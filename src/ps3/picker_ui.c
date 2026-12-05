@@ -131,7 +131,7 @@ static const PickerGlyph* nextGlyph(const char** text,bool small) {
     unsigned char c=(unsigned char)*(*text)++;
     if (c>=128) {while (((unsigned char)**text&0xc0)==0x80) ++*text;c='?';}
     if (c<32 || c>126) c='?';
-    return &(small?picker_fnt_small:picker_fnt_main)[c-32];
+    return &(small?picker_fnt_small:picker_fnt_main)[(unsigned int)c-32u];
 }
 static float textWidth(const char* text,bool small,float scale) {
     float width=0;if (text) while (*text) width+=nextGlyph(&text,small)->advance*scale;
