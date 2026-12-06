@@ -8087,7 +8087,12 @@ static RValue builtin_vertex_submit(VMContext* ctx, RValue* args, int32_t argCou
 }
 
 // Window stubs
+#ifdef PLATFORM_PS3
+// The PS3 always outputs full screen to the TV.
+STUB_RETURN_VALUE(window_get_fullscreen, 1.0)
+#else
 STUB_RETURN_ZERO(window_get_fullscreen)
+#endif
 STUB_RETURN_UNDEFINED(window_set_fullscreen)
 static RValue builtin_window_get_width(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     Runner* runner = ctx->runner;
@@ -11630,8 +11635,28 @@ static RValue builtin_color_get_value(MAYBE_UNUSED VMContext* ctx, RValue* args,
 }
 
 // Display stubs
+#ifdef PLATFORM_PS3
+// On PS3 report the real output size (set through runner->getWindowSize in ps3/main.c).
+static RValue builtin_display_get_width(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = ctx->runner;
+    int32_t w = 0, h = 0;
+    if (runner != nullptr && runner->getWindowSize != nullptr && runner->getWindowSize(&w, &h) && w > 0) {
+        return RValue_makeReal((GMLReal) w);
+    }
+    return RValue_makeReal(640.0);
+}
+static RValue builtin_display_get_height(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = ctx->runner;
+    int32_t w = 0, h = 0;
+    if (runner != nullptr && runner->getWindowSize != nullptr && runner->getWindowSize(&w, &h) && h > 0) {
+        return RValue_makeReal((GMLReal) h);
+    }
+    return RValue_makeReal(480.0);
+}
+#else
 STUB_RETURN_VALUE(display_get_width, 640.0)
 STUB_RETURN_VALUE(display_get_height, 480.0)
+#endif
 
 static int32_t resolveGuiWidth(Runner* runner) {
     if (runner->guiWidth > 0) return runner->guiWidth;
