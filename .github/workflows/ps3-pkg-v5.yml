@@ -1,0 +1,135 @@
+name: Build PS3 PKG v5 (shaders)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build PKG v5 (PS3 + shadow shaders)
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helper tools
+        run: |
+          (apt-get update && apt-get install -y python3 python-is-python3 ninja-build cmake git curl make g++ file) || true
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+
+      - name: Build bzip2 for PS3
+        run: |
+          curl -L https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz -o /tmp/bzip2.tar.gz
+          tar -xf /tmp/bzip2.tar.gz -C /tmp
+          make -C /tmp/bzip2-1.0.8 libbz2.a CFLAGS="-mcpu=cell -mtune=cell -maltivec -mhard-float -fmodulo-sched -ffunction-sections -fdata-sections -fomit-frame-pointer -fstrict-aliasing -funroll-loops -ftree-vectorize -Wall -Winline -O2 -g -D_FILE_OFFSET_BITS=64" CC=powerpc64-ps3-elf-gcc AR=powerpc64-ps3-elf-ar RANLIB=powerpc64-ps3-elf-ranlib -j$(nproc)
+          cp /tmp/bzip2-1.0.8/libbz2.a /usr/local/ps3dev/portlibs/ppu/lib/
+          cp /tmp/bzip2-1.0.8/bzlib.h /usr/local/ps3dev/portlibs/ppu/include/
+
+      - name: Link sfo and pkg tools
+        run: |
+          mkdir -p /tmp/shim
+          for t in sfo pkg; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              if [ -e "/usr/local/ps3dev/bin/$t.py" ]; then
+                ln -sf "/usr/local/ps3dev/bin/$t.py" "/tmp/shim/$t"
+                echo "linked $t -> $t.py"
+              fi
+            fi
+          done
+
+      - name: Compile shadow shaders (optional, falls back to no shadow shaders)
+        continue-on-error: true
+        run: |
+          set +e
+          export PS3DEV=/usr/local/ps3dev
+          export PATH="$PS3DEV/bin:$PATH"
+          export LD_LIBRARY_PATH=/usr/lib64:/usr/lib:$LD_LIBRARY_PATH
+          WS="$GITHUB_WORKSPACE"
+          echo "=== 1/3 NVIDIA Cg 3.1 ==="
+          curl -fL -s -o /tmp/cg.tgz http://developer.download.nvidia.com/cg/Cg_3.1/Cg-3.1_April2012_x86_64.tgz
+          tar -xzf /tmp/cg.tgz -C /
+          ls /usr/lib64/libCg.so
+          command -v cgcomp
+          mkdir -p /tmp/sh && cd /tmp/sh
+
+          cat > full.fcg <<'CG'
+          // Sun shadows for DELTARUNE: shd_shadowblend (mode 0), shd_shadowblend_evening (1), shd_forcecolour (2).
+          void main(float4 color:COLOR0,float2 uv:TEXCOORD0,
+                    uniform sampler2D uIndex:TEXUNIT0,uniform sampler2D uPalette:TEXUNIT1,
+                    uniform float uPaletteV,uniform float4 uMode,
+                    uniform float4 uShadowCol,uniform float4 uShadowPix,uniform float4 uForceCol,
+                    out float4 result) {
+              float4 base=tex2D(uIndex,uv);
+              if(uMode.x>.5)base=tex2D(uPalette,float2(base.r*(255.0/256.0)+.5/256.0,uPaletteV));
+              float4 c=base*color;
+              result=float4(uShadowCol.rgb,min(uShadowCol.a,c.a));
+              if(uMode.y>.5&&uMode.y<1.5) {
+                  float px=uv.x-uShadowPix.x*6.0;
+                  float4 left=tex2D(uIndex,float2(px,uv.y));
+                  if(uMode.x>.5)left=tex2D(uPalette,float2(left.r*(255.0/256.0)+.5/256.0,uPaletteV));
+                  if(px>=uShadowPix.y&&left.a>0.0)result=c;
+              } else if(uMode.y>1.5) {
+                  result=float4(uForceCol.rgb*base.a,c.a);
+              }
+          }
+          CG
+
+          cat > simple.fcg <<'CG'
+          // Same as full.fcg but without the extra neighbour lookup of the evening variant.
+          void main(float4 color:COLOR0,float2 uv:TEXCOORD0,
+                    uniform sampler2D uIndex:TEXUNIT0,uniform sampler2D uPalette:TEXUNIT1,
+                    uniform float uPaletteV,uniform float4 uMode,
+                    uniform float4 uShadowCol,uniform float4 uForceCol,
+                    out float4 result) {
+              float4 base=tex2D(uIndex,uv);
+              if(uMode.x>.5)base=tex2D(uPalette,float2(base.r*(255.0/256.0)+.5/256.0,uPaletteV));
+              float4 c=base*color;
+              result=float4(uShadowCol.rgb,min(uShadowCol.a,c.a));
+              if(uMode.y>1.5)result=float4(uForceCol.rgb*base.a,c.a);
+          }
+          CG
+
+          echo "=== 2/3 control: unchanged ripple shader ==="
+          cgcomp -f "$WS/src/ps3/ripple.fcg" /tmp/sh/ripple.fpo
+          echo "control exit=$?"
+          ls -la /tmp/sh/ripple.fpo
+
+          echo "=== 3/3 shadow shader variants ==="
+          OK=""
+          for v in full simple; do
+            echo "--- try $v ---"
+            cgcomp -f /tmp/sh/$v.fcg /tmp/sh/$v.fpo
+            rc=$?
+            echo "exit=$rc"
+            if [ $rc -eq 0 ] && [ -s /tmp/sh/$v.fpo ] && grep -q uShadowCol /tmp/sh/$v.fpo; then OK=$v; break; fi
+          done
+          [ -n "$OK" ] || { echo "SHADER BUILD FAILED: no variant compiled"; exit 1; }
+          echo "using variant: $OK"
+          python3 - "$OK" "$WS" <<'PY'
+          import sys
+          from pathlib import Path
+          v, ws = sys.argv[1], Path(sys.argv[2])
+          blob = Path("/tmp/sh/%s.fpo" % v).read_bytes()
+          assert blob[:2] == b"FP"
+          rows = ["  " + ", ".join("0x%02x" % b for b in blob[i:i+12]) for i in range(0, len(blob), 12)]
+          out = ws / "src" / "ps3" / "shadow_effect_fpo.c"
+          out.write_text("/* Generated from shadow_effect (%s) with cgcomp. */\nunsigned char shadow_effect_fpo[]={\n%s\n};\nunsigned int shadow_effect_fpo_len=%d;\n" % (v, ",\n".join(rows), len(blob)), newline="\n")
+          print("wrote", out, len(blob), "bytes")
+          PY
+          [ -s "$WS/src/ps3/shadow_effect_fpo.c" ] || { echo "SHADER BUILD FAILED: no output"; exit 1; }
+          echo '#define DONUT_SHADOW_SHADERS 1' > "$WS/src/gl_legacy/shadow_shaders_enabled.h"
+          echo "SHADOW SHADERS COMPILED OK ($OK)"
+
+      - name: Build PKG
+        env:
+          PS3DEV: /usr/local/ps3dev
+          PSL1GHT: /usr/local/ps3dev
+        run: |
+          export PATH="/tmp/shim:$PATH"
+          if [ -f src/gl_legacy/shadow_shaders_enabled.h ]; then echo ">>> building WITH shadow shaders"; else echo ">>> building WITHOUT shadow shaders"; fi
+          bash tools/build-ps3-release.sh
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg
+          path: dist/*.pkg
