@@ -5,6 +5,7 @@ void main(float4 color:COLOR0,float2 uv:TEXCOORD0,
           uniform float4 uSand1,uniform float4 uSand2,uniform float4 uSand3,
           uniform float4 uSand4,uniform float4 uSandColor,
           uniform float4 uTone,uniform float4 uToneDark,uniform float4 uToneLight,
+          uniform float4 uShadowCol,uniform float4 uShadowPix,uniform float4 uForceCol,
           out float4 result) {
     float4 base=tex2D(uIndex,uv);
     if(uEffect.x>.5)base=tex2D(uPalette,float2(base.r*(255.0/256.0)+.5/256.0,uPaletteV));
@@ -27,9 +28,21 @@ void main(float4 color:COLOR0,float2 uv:TEXCOORD0,
         float3 gray=dot(base.rgb,float3(.3,.59,.11)).xxx;
         if(min(min(dot(d1,d1),dot(d2,d2)),min(dot(d3,d3),dot(d4,d4)))<.000016)gray=uSandColor.rgb;
         result=float4(gray,base.a);
-    } else {
+    } else if(uEffect.y<5.5) {
         float lum=dot(base.rgb,float3(.3,.59,.11));
         float3 tone=lerp(uToneDark.rgb,uToneLight.rgb,lum);
         result=float4(lerp(lum.xxx,base.rgb,uTone.x)*lerp(float3(1,1,1),tone,uTone.z)*uTone.y,base.a);
+    } else if(uEffect.y<7.5) {
+        // shd_shadowblend: flat colour, alpha limited to the shadow alpha.
+        result=float4(uShadowCol.rgb,min(uShadowCol.a,result.a));
+    } else if(uEffect.y<8.5) {
+        // shd_shadowblend_evening: flat colour on the left edge and where the pixel 6 texels left is transparent.
+        float px=uv.x-uShadowPix.x*6.0;
+        float4 left=tex2D(uIndex,float2(px,uv.y));
+        if(uEffect.x>.5)left=tex2D(uPalette,float2(left.r*(255.0/256.0)+.5/256.0,uPaletteV));
+        if(px<uShadowPix.y||left.a<=0.0)result=float4(uShadowCol.rgb,min(uShadowCol.a,result.a));
+    } else {
+        // shd_forcecolour: silhouette in one colour.
+        result=float4(uForceCol.rgb*base.a,result.a);
     }
 }

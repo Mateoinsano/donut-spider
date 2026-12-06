@@ -126,6 +126,26 @@ static void sys_callback(uint64_t status, uint64_t param, void* userdata) {
     }
 }
 
+// Optional experiment flags, one "name=0|1" per line, read from /dev_hdd0/DELTARUNE/ps3_options.txt.
+extern int gDonutFlipSurfacesHost;
+extern int gDonutFlipSurfacesApp;
+extern int gDonutFlipSpritePos;
+static void ps3LoadDonutOptions(void) {
+    FILE* f = fopen("/dev_hdd0/DELTARUNE/ps3_options.txt", "r");
+    if (f == nullptr) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        char name[64];
+        int value = 0;
+        if (sscanf(line, " %63[a-z_] = %d", name, &value) != 2) continue;
+        if (strcmp(name, "flip_surfaces_host") == 0) gDonutFlipSurfacesHost = value;
+        else if (strcmp(name, "flip_surfaces_app") == 0) gDonutFlipSurfacesApp = value;
+        else if (strcmp(name, "flip_sprite_pos") == 0) gDonutFlipSpritePos = value;
+    }
+    fclose(f);
+    PS3SessionLog_event("Options: flip_surfaces_host=%d flip_surfaces_app=%d flip_sprite_pos=%d", gDonutFlipSurfacesHost, gDonutFlipSurfacesApp, gDonutFlipSpritePos);
+}
+
 // Reports the real TV output size to GML (window_get_width/height, display_get_width/height).
 // Without this hook the VM falls back to the 640x480 defaults, so games that scale and
 // center the application_surface themselves (e.g. the DeltaESP border mods) draw it
@@ -399,6 +419,7 @@ int main(int argc, char* argv[]) {
     Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem);
     runner->debugMode = true;
     runner->getWindowSize = ps3GetWindowSize;
+    ps3LoadDonutOptions();
     extern bool gPS3GL_DebugLogEnabled;
     gPS3GL_DebugLogEnabled = false;
 
