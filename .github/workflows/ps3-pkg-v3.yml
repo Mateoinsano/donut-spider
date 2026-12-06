@@ -1,0 +1,83 @@
+name: Build PS3 PKG v3 (shaders)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build PKG v3 (PS3 + shadow shaders)
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helper tools
+        run: |
+          (apt-get update && apt-get install -y python3 python-is-python3 ninja-build cmake git curl make g++ file) || true
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+
+      - name: Build bzip2 for PS3
+        run: |
+          curl -L https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz -o /tmp/bzip2.tar.gz
+          tar -xf /tmp/bzip2.tar.gz -C /tmp
+          make -C /tmp/bzip2-1.0.8 libbz2.a CFLAGS="-mcpu=cell -mtune=cell -maltivec -mhard-float -fmodulo-sched -ffunction-sections -fdata-sections -fomit-frame-pointer -fstrict-aliasing -funroll-loops -ftree-vectorize -Wall -Winline -O2 -g -D_FILE_OFFSET_BITS=64" CC=powerpc64-ps3-elf-gcc AR=powerpc64-ps3-elf-ar RANLIB=powerpc64-ps3-elf-ranlib -j$(nproc)
+          cp /tmp/bzip2-1.0.8/libbz2.a /usr/local/ps3dev/portlibs/ppu/lib/
+          cp /tmp/bzip2-1.0.8/bzlib.h /usr/local/ps3dev/portlibs/ppu/include/
+
+      - name: Link sfo and pkg tools
+        run: |
+          mkdir -p /tmp/shim
+          for t in sfo pkg; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              if [ -e "/usr/local/ps3dev/bin/$t.py" ]; then
+                ln -sf "/usr/local/ps3dev/bin/$t.py" "/tmp/shim/$t"
+                echo "linked $t -> $t.py"
+              fi
+            fi
+          done
+
+      - name: Compile shadow shaders (optional, falls back to the old shader)
+        continue-on-error: true
+        run: |
+          set +e
+          export PS3DEV=/usr/local/ps3dev
+          export PATH="$PS3DEV/bin:/tmp/cgbin:$PATH"
+          echo "=== 1/4 look for cgcomp ==="
+          command -v cgcomp || echo "cgcomp not found yet"
+          echo "=== 2/4 download NVIDIA Cg 3.1 ==="
+          curl -fL -o /tmp/cg.tgz http://developer.download.nvidia.com/cg/Cg_3.1/Cg-3.1_April2012_x86_64.tgz
+          echo "curl exit: $?"
+          ls -la /tmp/cg.tgz
+          tar -tzf /tmp/cg.tgz | head -8
+          tar -xzf /tmp/cg.tgz -C /
+          export LD_LIBRARY_PATH=/usr/lib64:/usr/lib:$LD_LIBRARY_PATH
+          ls /usr/lib64/libCg* /usr/lib/libCg* 2>/dev/null
+          echo "=== 3/4 build cgcomp if missing ==="
+          if ! command -v cgcomp >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/ps3dev/PSL1GHT /tmp/PSL1GHT
+            ls /tmp/PSL1GHT/tools/cgcomp
+            make -C /tmp/PSL1GHT/tools/cgcomp CXXFLAGS="-O2 -I/usr/include" LDFLAGS="-L/usr/lib64 -L/usr/lib" 2>&1 | tail -25
+            mkdir -p /tmp/cgbin
+            find /tmp/PSL1GHT/tools/cgcomp -maxdepth 2 -type f -name cgcomp -exec cp {} /tmp/cgbin/ \;
+          fi
+          command -v cgcomp || { echo "SHADER BUILD FAILED: no cgcomp"; exit 1; }
+          echo "=== 4/4 compile shaders ==="
+          python3 tools/embed-ps3-color-shader.py || { echo "SHADER BUILD FAILED: cgcomp error"; git checkout -- src/ps3/color_effect_fpo.c src/ps3/ripple_fpo.c; exit 1; }
+          grep -q uShadowCol src/ps3/color_effect.fpo || { echo "SHADER BUILD FAILED: new uniforms missing"; git checkout -- src/ps3/color_effect_fpo.c src/ps3/ripple_fpo.c; exit 1; }
+          echo '#define DONUT_SHADOW_SHADERS 1' > src/gl_legacy/shadow_shaders_enabled.h
+          echo "SHADOW SHADERS COMPILED OK"
+
+      - name: Build PKG
+        env:
+          PS3DEV: /usr/local/ps3dev
+          PSL1GHT: /usr/local/ps3dev
+        run: |
+          export PATH="/tmp/shim:$PATH"
+          if [ -f src/gl_legacy/shadow_shaders_enabled.h ]; then echo ">>> building WITH shadow shaders"; else echo ">>> building WITHOUT shadow shaders"; fi
+          bash tools/build-ps3-release.sh
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg
+          path: dist/*.pkg
