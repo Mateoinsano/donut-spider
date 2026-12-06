@@ -7106,6 +7106,20 @@ static RValue builtin_ini_section_exists(VMContext* ctx, RValue* args, int32_t a
     return RValue_makeBool(Ini_hasSection(runner->currentIni, section));
 }
 
+static RValue builtin_ini_key_exists(VMContext* ctx, RValue* args, int32_t argCount) {
+    Runner* runner = ctx->runner;
+    if (2 > argCount || runner->currentIni == nullptr) return RValue_makeBool(false);
+
+    const char* section = (args[0].type == RVALUE_STRING ? args[0].string : "");
+    const char* key = (args[1].type == RVALUE_STRING ? args[1].string : "");
+    return RValue_makeBool(Ini_hasKey(runner->currentIni, section, key));
+}
+
+// surface_depth_disable(bool): the PS3 surfaces never have a depth buffer, nothing to do.
+static RValue builtin_surface_depth_disable(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeUndefined();
+}
+
 // ===[ Text File Functions ]===
 
 static int32_t findFreeTextFileSlot(Runner* runner) {
@@ -16760,6 +16774,41 @@ static RValue builtin_sprite_get_info(VMContext* ctx, RValue* args, int32_t argC
     VM_structSetAndFreeVal(ctx, ret, "nineslice", RValue_makeUndefined(), -1);
     VM_structSetAndFreeVal(ctx, ret, "messages", RValue_makeUndefined(), -1);
     VM_structSetAndFreeVal(ctx, ret, "frame_info", RValue_makeUndefined(), -1);
+
+    // "frames": one struct per sub-image with its texture-page geometry.
+    // Games such as Deltarune (draw_shadowcast / sun shadows) read frames[i].w/.h/.x_offset/.y_offset.
+    {
+        int32_t frameCount = (int32_t) sprite->textureCount;
+        GMLArray* frames = GMLArray_create(ctx->dataWin->gen8.wadVersion, frameCount);
+        for (int32_t i = 0; frameCount > i; i++) {
+            Instance* fr = Runner_createStruct(ctx->runner);
+            GMLReal fw = (GMLReal) sprite->width;
+            GMLReal fh = (GMLReal) sprite->height;
+            GMLReal cropW = fw, cropH = fh, origW = fw, origH = fh, offX = 0.0, offY = 0.0;
+            int32_t tpagIndex = (sprite->tpagIndices != nullptr) ? sprite->tpagIndices[i] : -1;
+            if (tpagIndex >= 0 && (uint32_t) tpagIndex < ctx->dataWin->tpag.count) {
+                TexturePageItem* tp = &ctx->dataWin->tpag.items[tpagIndex];
+                fw = (GMLReal) tp->sourceWidth;
+                fh = (GMLReal) tp->sourceHeight;
+                cropW = (GMLReal) tp->sourceWidth;
+                cropH = (GMLReal) tp->sourceHeight;
+                origW = (GMLReal) tp->boundingWidth;
+                origH = (GMLReal) tp->boundingHeight;
+                offX = (GMLReal) tp->targetX;
+                offY = (GMLReal) tp->targetY;
+            }
+            VM_structSetAndFreeVal(ctx, fr, "w", RValue_makeReal(fw), -1);
+            VM_structSetAndFreeVal(ctx, fr, "h", RValue_makeReal(fh), -1);
+            VM_structSetAndFreeVal(ctx, fr, "crop_width", RValue_makeReal(cropW), -1);
+            VM_structSetAndFreeVal(ctx, fr, "crop_height", RValue_makeReal(cropH), -1);
+            VM_structSetAndFreeVal(ctx, fr, "original_width", RValue_makeReal(origW), -1);
+            VM_structSetAndFreeVal(ctx, fr, "original_height", RValue_makeReal(origH), -1);
+            VM_structSetAndFreeVal(ctx, fr, "x_offset", RValue_makeReal(offX), -1);
+            VM_structSetAndFreeVal(ctx, fr, "y_offset", RValue_makeReal(offY), -1);
+            *GMLArray_slot(frames, i) = RValue_makeStructAndIncRef(fr);
+        }
+        VM_structSetAndFreeVal(ctx, ret, "frames", RValue_makeArray(frames), -1);
+    }
     VM_structSetAndFreeVal(ctx, ret, "frame_speed", RValue_makeReal(sprite->gms2PlaybackSpeed), -1);
     VM_structSetAndFreeVal(ctx, ret, "frame_type", RValue_makeReal(sprite->gms2PlaybackSpeedType), -1);
 
@@ -17186,6 +17235,8 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "ini_read_string", builtin_ini_read_string);
     VM_registerBuiltin(ctx, "ini_read_real", builtin_ini_read_real);
     VM_registerBuiltin(ctx, "ini_section_exists", builtin_ini_section_exists);
+    VM_registerBuiltin(ctx, "ini_key_exists", builtin_ini_key_exists);
+    VM_registerBuiltin(ctx, "surface_depth_disable", builtin_surface_depth_disable);
 
     // Directory
     VM_registerBuiltin(ctx, "directory_exists", builtin_directory_exists);
