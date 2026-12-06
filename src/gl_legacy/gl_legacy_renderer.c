@@ -83,6 +83,12 @@ static void glApplyProjection(Renderer* renderer, const Matrix4f* viewMatrix, co
     glLoadMatrixf(worldView.m);
 }
 
+// ===[ Runtime experiment flags (set from /dev_hdd0/DELTARUNE/ps3_options.txt in ps3/main.c) ]===
+// All default to 0 (original behaviour).
+int gDonutFlipSurfacesHost = 0; // user surfaces drawn onto the host framebuffer: flip V
+int gDonutFlipSurfacesApp = 0;  // user surfaces drawn onto the application surface / another surface: flip V
+int gDonutFlipSpritePos = 0;    // draw_sprite_pos: flip V
+
 // ===[ Vtable Implementations ]===
 
 static void glInit(Renderer* renderer, DataWin* dataWin) {
@@ -700,6 +706,7 @@ static void glDrawSpritePos(Renderer* renderer, int32_t tpagIndex, float x1, flo
     float v0 = (float) tpag->sourceY / (float) texH;
     float u1 = (float) (tpag->sourceX + tpag->sourceWidth) / (float) texW;
     float v1 = (float) (tpag->sourceY + tpag->sourceHeight) / (float) texH;
+    if (gDonutFlipSpritePos) { float tmpV = v0; v0 = v1; v1 = tmpV; }
 
     glBegin(GL_QUADS);
         glColor4f(1.0f, 1.0f, 1.0f, alpha);
@@ -2001,6 +2008,13 @@ static void glLegacyDrawSurface(Renderer* renderer, int32_t surfaceId, int32_t s
     float v0 = (float) srcTop / (float) texH;
     float v1 = (float) (srcTop + srcHeight) / (float) texH;
 
+    {
+        bool toHost = (gl->activeSurfaceId == RENDER_TARGET_HOST_FRAMEBUFFER);
+        bool isAppSurface = (renderer->runner != nullptr && surfaceId == renderer->runner->applicationSurfaceId);
+        if (!isAppSurface && ((toHost && gDonutFlipSurfacesHost) || (!toHost && gDonutFlipSurfacesApp))) {
+            float tmpV = v0; v0 = v1; v1 = tmpV;
+        }
+    }
 
     float r = (float) BGR_R(color) / 255.0f;
     float g = (float) BGR_G(color) / 255.0f;

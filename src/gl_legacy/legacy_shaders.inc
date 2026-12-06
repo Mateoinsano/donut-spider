@@ -1,6 +1,18 @@
 // The legacy renderer still owns geometry/transforms. On desktop the original
 // WAD fragment program runs with fixed-function vertex inputs. PS3 uses its
 // indexed texture CLUT for palette substitution, retaining exact WAD colors.
+#if defined(__has_include)
+#if __has_include("shadow_shaders_enabled.h")
+#include "shadow_shaders_enabled.h"
+#endif
+#endif
+// Kinds 8-10 (sun shadows) need the extended PS3 colour-effect program; the workflow
+// defines DONUT_SHADOW_SHADERS only when it managed to recompile it.
+#if defined(DONUT_SHADOW_SHADERS) || !defined(PLATFORM_PS3)
+#define LEGACY_SHADOW_KINDS 1
+#else
+#define LEGACY_SHADOW_KINDS 0
+#endif
 static int legacyShaderKind(GLLegacyRenderer* gl,int32_t index) {
     if(!gl->base.dataWin||index<0||(uint32_t)index>=gl->base.dataWin->shdr.count)return 0;
     Shader* shader=&gl->base.dataWin->shdr.shaders[index];
@@ -12,6 +24,11 @@ static int legacyShaderKind(GLLegacyRenderer* gl,int32_t index) {
     if(!strcmp(shader->name,"shd_grayscalesand")||!strcmp(shader->name,"shd_grayscalesand_tolerance"))return 5;
     if(!strcmp(shader->name,"shd_tone"))return 6;
     if(!strcmp(shader->name,"shd_ripple"))return 7;
+#if LEGACY_SHADOW_KINDS
+    if(!strcmp(shader->name,"shd_shadowblend"))return 8;
+    if(!strcmp(shader->name,"shd_shadowblend_evening"))return 9;
+    if(!strcmp(shader->name,"shd_forcecolour"))return 10;
+#endif
     return 0;
 }
 
@@ -62,6 +79,13 @@ static int32_t glShaderGetUniform(Renderer* renderer,int32_t index,char* name) {
         "sand1","sand2","sand3","sand4","sandcol","saturation","brightness","tone_factor","tone_dark","tone_light",
         "rippleCenter","rippleRad"};
     int kind=legacyShaderKind((GLLegacyRenderer*)renderer,index);
+    if(kind>=8) {
+        // Re-use colour slots: shadowCol -> 8, pixelw -> 4, forceColour -> 5.
+        if(!strcmp(name,"shadowCol"))return index*16+8;
+        if(!strcmp(name,"pixelw"))return index*16+4;
+        if(!strcmp(name,"forceColour"))return index*16+5;
+        return -1;
+    }
     for(int i=0;i<16;++i)if(!strcmp(name,names[i])&&((kind==1&&i<3)||(kind==2&&i==3)||
         (kind==5&&i>=4&&i<=8)||(kind==6&&i>=9&&i<14)||(kind==7&&i>=14)))return index*16+i;
     return -1;
@@ -193,6 +217,13 @@ static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex) {
         if(kind==5) {
             const char* names[]={"uSand1","uSand2","uSand3","uSand4","uSandColor"};
             for(int i=0;i<5;++i){float* v=state->colorUniforms[4+i];glUniform4f(glGetUniformLocation(program,names[i]),v[0],v[1],v[2],0);}
+        } else if(kind==8||kind==9) {
+            float* sc=state->colorUniforms[8];float* pw=state->colorUniforms[4];
+            glUniform4f(glGetUniformLocation(program,"uShadowCol"),sc[0],sc[1],sc[2],sc[3]);
+            glUniform4f(glGetUniformLocation(program,"uShadowPix"),pw[0],pw[1],0,0);
+        } else if(kind==10) {
+            float* fc=state->colorUniforms[5];
+            glUniform4f(glGetUniformLocation(program,"uForceCol"),fc[0],fc[1],fc[2],0);
         } else if(kind==6) {
             glUniform4f(glGetUniformLocation(program,"uTone"),state->colorUniforms[9][0],state->colorUniforms[10][0],state->colorUniforms[11][0],0);
             float* dark=state->colorUniforms[12];float* light=state->colorUniforms[13];
@@ -221,6 +252,15 @@ static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex) {
         float* center=state->colorUniforms[14];float* radius=state->colorUniforms[15];
         glUniform2f(glGetUniformLocation(state->program,"rippleCenter"),center[0],center[1]);
         glUniform3f(glGetUniformLocation(state->program,"rippleRad"),radius[0],radius[1],radius[2]);
+    }
+    else if(kind==8||kind==9) {
+        float* sc=state->colorUniforms[8];float* pw=state->colorUniforms[4];
+        glUniform4f(glGetUniformLocation(state->program,"shadowCol"),sc[0],sc[1],sc[2],sc[3]);
+        if(kind==9)glUniform2f(glGetUniformLocation(state->program,"pixelw"),pw[0],pw[1]);
+    }
+    else if(kind==10) {
+        float* fc=state->colorUniforms[5];
+        glUniform3f(glGetUniformLocation(state->program,"forceColour"),fc[0],fc[1],fc[2]);
     }
     else if(kind==5||kind==6) {
         const char* names[]={"sand1","sand2","sand3","sand4","sandcol","saturation","brightness","tone_factor","tone_dark","tone_light"};
