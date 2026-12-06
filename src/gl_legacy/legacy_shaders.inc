@@ -6,8 +6,8 @@
 #include "shadow_shaders_enabled.h"
 #endif
 #endif
-// Kinds 8-10 (sun shadows) need the extended PS3 colour-effect program; the workflow
-// defines DONUT_SHADOW_SHADERS only when it managed to recompile it.
+// Kinds 8-10 (sun shadows) use their own small PS3 program (shadow_effect). The workflow
+// defines DONUT_SHADOW_SHADERS only when it managed to compile it.
 #if defined(DONUT_SHADOW_SHADERS) || !defined(PLATFORM_PS3)
 #define LEGACY_SHADOW_KINDS 1
 #else
@@ -188,6 +188,33 @@ static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex) {
         glUniform4f(glGetUniformLocation(gl->rippleProgram,"uRippleRadius"),radius[0],radius[1],radius[2],0);
         return;
     }
+#if LEGACY_SHADOW_KINDS
+    if (kind >= 8) {
+        static GLuint sShadowProgram = 0;
+        float shadowPaletteV=PS3Textures_getTpagPaletteV(tpagIndex);
+        bool shadowIndexed=shadowPaletteV>=0;
+        GLuint shadowPalette=shadowIndexed?PS3Textures_getClutTexture():0;
+        glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,shadowPalette);glEnable(GL_TEXTURE_2D);glActiveTexture(GL_TEXTURE0);
+        if (!sShadowProgram) {
+            extern unsigned char shadow_effect_fpo[]; extern unsigned int shadow_effect_fpo_len;
+            GLuint shader=glCreateShader(GL_FRAGMENT_SHADER);
+            glShaderBinary(1,&shader,PS3GL_SHADER_BINARY_FPO,shadow_effect_fpo,shadow_effect_fpo_len);
+            sShadowProgram=glCreateProgram();glAttachShader(sShadowProgram,shader);glLinkProgram(sShadowProgram);
+            glUseProgram(sShadowProgram);
+            glUniform1i(glGetUniformLocation(sShadowProgram,"uIndex"),0);
+            glUniform1i(glGetUniformLocation(sShadowProgram,"uPalette"),1);
+        }
+        glUseProgram(sShadowProgram);
+        GLint loc;
+        if((loc=glGetUniformLocation(sShadowProgram,"uPaletteV"))>=0)glUniform1f(loc,shadowIndexed?shadowPaletteV:0.f);
+        if((loc=glGetUniformLocation(sShadowProgram,"uMode"))>=0)glUniform4f(loc,shadowIndexed?1.f:0.f,(float)(kind-8),0,0);
+        float* sc=state->colorUniforms[8];float* pw=state->colorUniforms[4];float* fc=state->colorUniforms[5];
+        if((loc=glGetUniformLocation(sShadowProgram,"uShadowCol"))>=0)glUniform4f(loc,sc[0],sc[1],sc[2],sc[3]);
+        if((loc=glGetUniformLocation(sShadowProgram,"uShadowPix"))>=0)glUniform4f(loc,pw[0],pw[1],0,0);
+        if((loc=glGetUniformLocation(sShadowProgram,"uForceCol"))>=0)glUniform4f(loc,fc[0],fc[1],fc[2],0);
+        return;
+    }
+#endif
     float paletteV=PS3Textures_getTpagPaletteV(tpagIndex);
     bool indexed=paletteV>=0;
     GLuint palette=indexed?PS3Textures_getClutTexture():0;
@@ -217,13 +244,6 @@ static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex) {
         if(kind==5) {
             const char* names[]={"uSand1","uSand2","uSand3","uSand4","uSandColor"};
             for(int i=0;i<5;++i){float* v=state->colorUniforms[4+i];glUniform4f(glGetUniformLocation(program,names[i]),v[0],v[1],v[2],0);}
-        } else if(kind==8||kind==9) {
-            float* sc=state->colorUniforms[8];float* pw=state->colorUniforms[4];
-            glUniform4f(glGetUniformLocation(program,"uShadowCol"),sc[0],sc[1],sc[2],sc[3]);
-            glUniform4f(glGetUniformLocation(program,"uShadowPix"),pw[0],pw[1],0,0);
-        } else if(kind==10) {
-            float* fc=state->colorUniforms[5];
-            glUniform4f(glGetUniformLocation(program,"uForceCol"),fc[0],fc[1],fc[2],0);
         } else if(kind==6) {
             glUniform4f(glGetUniformLocation(program,"uTone"),state->colorUniforms[9][0],state->colorUniforms[10][0],state->colorUniforms[11][0],0);
             float* dark=state->colorUniforms[12];float* light=state->colorUniforms[13];
