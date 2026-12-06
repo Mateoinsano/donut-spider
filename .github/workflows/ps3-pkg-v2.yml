@@ -1,0 +1,62 @@
+name: Build PS3 PKG v2 (manual)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build PKG v2 (PS3)
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helper tools
+        run: |
+          (apt-get update && apt-get install -y python3 python-is-python3 ninja-build cmake git curl make) || true
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+
+      - name: Build bzip2 for PS3
+        run: |
+          curl -L https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz -o /tmp/bzip2.tar.gz
+          tar -xf /tmp/bzip2.tar.gz -C /tmp
+          make -C /tmp/bzip2-1.0.8 libbz2.a CFLAGS="-mcpu=cell -mtune=cell -maltivec -mhard-float -fmodulo-sched -ffunction-sections -fdata-sections -fomit-frame-pointer -fstrict-aliasing -funroll-loops -ftree-vectorize -Wall -Winline -O2 -g -D_FILE_OFFSET_BITS=64" CC=powerpc64-ps3-elf-gcc AR=powerpc64-ps3-elf-ar RANLIB=powerpc64-ps3-elf-ranlib -j$(nproc)
+          cp /tmp/bzip2-1.0.8/libbz2.a /usr/local/ps3dev/portlibs/ppu/lib/
+          cp /tmp/bzip2-1.0.8/bzlib.h /usr/local/ps3dev/portlibs/ppu/include/
+
+      - name: Show packaging tools
+        run: |
+          echo "--- ps3dev/bin ---"
+          ls /usr/local/ps3dev/bin | head -80
+          echo "--- sfo / pkg / package_finalize ---"
+          ls /usr/local/ps3dev/bin | grep -i -E "sfo|pkg|package" || true
+          echo "--- python ---"
+          (python --version; python3 --version) 2>&1 || true
+
+      - name: Link sfo and pkg tools
+        run: |
+          mkdir -p /tmp/shim
+          for t in sfo pkg; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              if [ -e "/usr/local/ps3dev/bin/$t.py" ]; then
+                ln -sf "/usr/local/ps3dev/bin/$t.py" "/tmp/shim/$t"
+                echo "linked $t -> $t.py"
+              else
+                echo "NOT FOUND: $t and $t.py"
+              fi
+            fi
+          done
+
+      - name: Build PKG
+        env:
+          PS3DEV: /usr/local/ps3dev
+          PSL1GHT: /usr/local/ps3dev
+        run: |
+          export PATH="/tmp/shim:$PATH"
+          bash tools/build-ps3-release.sh
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg
+          path: dist/*.pkg
