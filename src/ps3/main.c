@@ -126,6 +126,18 @@ static void sys_callback(uint64_t status, uint64_t param, void* userdata) {
     }
 }
 
+// Reports the real TV output size to GML (window_get_width/height, display_get_width/height).
+// Without this hook the VM falls back to the 640x480 defaults, so games that scale and
+// center the application_surface themselves (e.g. the DeltaESP border mods) draw it
+// unscaled in a corner.
+static bool ps3GetWindowSize(int32_t* outW, int32_t* outH) {
+    if (outW == nullptr || outH == nullptr) return false;
+    if (display_width == 0 || display_height == 0) return false;
+    *outW = (int32_t) display_width;
+    *outH = (int32_t) display_height;
+    return true;
+}
+
 static char* directoryOfPath(const char* path) {
     if (path == nullptr || path[0] == '\0') return safeStrdup("./");
     const char* slash = strrchr(path, '/');
@@ -386,6 +398,7 @@ int main(int argc, char* argv[]) {
     // Initialize the runner
     Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem);
     runner->debugMode = true;
+    runner->getWindowSize = ps3GetWindowSize;
     extern bool gPS3GL_DebugLogEnabled;
     gPS3GL_DebugLogEnabled = false;
 
