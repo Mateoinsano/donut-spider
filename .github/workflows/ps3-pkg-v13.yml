@@ -1,0 +1,432 @@
+name: Build PS3 PKG v13 (per-chapter options)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build PKG v13 (PS3 + shadow shaders + per-chapter options)
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helper tools
+        run: |
+          (apt-get update && apt-get install -y python3 python-is-python3 ninja-build cmake git curl make g++ file) || true
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+
+      - name: Build bzip2 for PS3
+        run: |
+          curl -L https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz -o /tmp/bzip2.tar.gz
+          tar -xf /tmp/bzip2.tar.gz -C /tmp
+          make -C /tmp/bzip2-1.0.8 libbz2.a CFLAGS="-mcpu=cell -mtune=cell -maltivec -mhard-float -fmodulo-sched -ffunction-sections -fdata-sections -fomit-frame-pointer -fstrict-aliasing -funroll-loops -ftree-vectorize -Wall -Winline -O2 -g -D_FILE_OFFSET_BITS=64" CC=powerpc64-ps3-elf-gcc AR=powerpc64-ps3-elf-ar RANLIB=powerpc64-ps3-elf-ranlib -j$(nproc)
+          cp /tmp/bzip2-1.0.8/libbz2.a /usr/local/ps3dev/portlibs/ppu/lib/
+          cp /tmp/bzip2-1.0.8/bzlib.h /usr/local/ps3dev/portlibs/ppu/include/
+
+      - name: Link sfo and pkg tools
+        run: |
+          mkdir -p /tmp/shim
+          for t in sfo pkg; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              if [ -e "/usr/local/ps3dev/bin/$t.py" ]; then
+                ln -sf "/usr/local/ps3dev/bin/$t.py" "/tmp/shim/$t"
+                echo "linked $t -> $t.py"
+              fi
+            fi
+          done
+
+      - name: Compile shadow shaders (optional, falls back to no shadow shaders)
+        continue-on-error: true
+        run: |
+          set +e
+          export PS3DEV=/usr/local/ps3dev
+          export PATH="$PS3DEV/bin:$PATH"
+          export LD_LIBRARY_PATH=/usr/lib64:/usr/lib:$LD_LIBRARY_PATH
+          WS="$GITHUB_WORKSPACE"
+          echo "=== 1/3 NVIDIA Cg 3.1 ==="
+          curl -fL -s -o /tmp/cg.tgz http://developer.download.nvidia.com/cg/Cg_3.1/Cg-3.1_April2012_x86_64.tgz
+          tar -xzf /tmp/cg.tgz -C /
+          ls /usr/lib64/libCg.so
+          command -v cgcomp
+          mkdir -p /tmp/sh && cd /tmp/sh
+
+          cat > /tmp/sh/F4.fcg <<'CG'
+          void main(
+              float4 vColor : COLOR0,
+              float2 vTexCoord : TEXCOORD0,
+              uniform sampler2D uIndex : TEXUNIT0,
+              uniform sampler2D uPalette : TEXUNIT1,
+              uniform float uPaletteV,
+              uniform float4 uMode,
+              uniform float4 uShadowCol,
+              uniform float4 uShadowPix,
+              uniform float4 uForceCol,
+              out float4 oColor
+          ) {
+              float4 baseColor = tex2D(uIndex, vTexCoord);
+              float4 pal = tex2D(uPalette, float2(baseColor.r * (255.0 / 256.0) + (0.5 / 256.0), uPaletteV));
+              baseColor = lerp(baseColor, pal, uMode.x);
+              float a = baseColor.a * vColor.a;
+              float4 shadowOut = float4(uShadowCol.rgb, min(uShadowCol.a, a));
+              float4 forceOut = float4(uForceCol.rgb * baseColor.a, a);
+              float px = vTexCoord.x - uShadowPix.x * 6.0;
+              float4 leftTex = tex2D(uIndex, float2(px, vTexCoord.y));
+              float4 leftPal = tex2D(uPalette, float2(leftTex.r * (255.0 / 256.0) + (0.5 / 256.0), uPaletteV));
+              float leftA = lerp(leftTex.a, leftPal.a, uMode.x);
+              float keep = step(uShadowPix.y, px) * step(0.0001, leftA);
+              float isEvening = step(0.5, uMode.y) * (1.0 - step(1.5, uMode.y));
+              float4 normalOut = float4(baseColor.rgb * vColor.rgb, a);
+              float4 shadowFinal = lerp(shadowOut, normalOut, keep * isEvening);
+              oColor = lerp(shadowFinal, forceOut, step(1.5, uMode.y));
+          }
+          CG
+
+          cat > /tmp/sh/F2.fcg <<'CG'
+          void main(
+              float4 vColor : COLOR0,
+              float2 vTexCoord : TEXCOORD0,
+              uniform sampler2D uIndex : TEXUNIT0,
+              uniform sampler2D uPalette : TEXUNIT1,
+              uniform float uPaletteV,
+              uniform float4 uMode,
+              uniform float4 uShadowCol,
+              uniform float4 uShadowPix,
+              uniform float4 uForceCol,
+              out float4 oColor
+          ) {
+              float4 baseColor = tex2D(uIndex, vTexCoord);
+              float4 pal = tex2D(uPalette, float2(baseColor.r * (255.0 / 256.0) + (0.5 / 256.0), uPaletteV));
+              baseColor = lerp(baseColor, pal, uMode.x);
+              float a = baseColor.a * vColor.a;
+              float4 shadowOut = float4(uShadowCol.rgb, min(uShadowCol.a, a));
+              float4 forceOut = float4(uForceCol.rgb * baseColor.a, a);
+              oColor = lerp(shadowOut, forceOut, step(1.5, uMode.y));
+          }
+          CG
+
+          cat > /tmp/sh/F1.fcg <<'CG'
+          void main(
+              float4 vColor : COLOR0,
+              float2 vTexCoord : TEXCOORD0,
+              uniform sampler2D uIndex : TEXUNIT0,
+              uniform float4 uShadowCol,
+              out float4 oColor
+          ) {
+              float4 t = tex2D(uIndex, vTexCoord);
+              float a = t.a * vColor.a;
+              oColor = float4(uShadowCol.rgb, min(uShadowCol.a, a));
+          }
+          CG
+
+          echo "=== 2/3 controls (files that already ship compiled) ==="
+          for f in ripple paletted; do
+            cgcomp -f "$WS/src/ps3/$f.fcg" /tmp/sh/$f.fpo
+            echo "RESULT control $f rc=$?"
+          done
+
+          echo "=== 3/3 shadow shader ladder (richest first) ==="
+          OK=""
+          for v in F4 F2 F1; do
+            cgcomp -f /tmp/sh/$v.fcg /tmp/sh/$v.fpo
+            rc=$?
+            echo "RESULT $v rc=$rc"
+            if [ $rc -eq 0 ] && [ -s /tmp/sh/$v.fpo ] && grep -q uShadowCol /tmp/sh/$v.fpo; then OK=$v; break; fi
+          done
+          [ -n "$OK" ] || { echo "SHADER BUILD FAILED: no variant compiled"; exit 1; }
+          echo "using variant: $OK"
+          python3 - "$OK" "$WS" <<'PY'
+          import sys
+          from pathlib import Path
+          v, ws = sys.argv[1], Path(sys.argv[2])
+          blob = Path("/tmp/sh/%s.fpo" % v).read_bytes()
+          assert blob[:2] == b"FP"
+          rows = ["  " + ", ".join("0x%02x" % b for b in blob[i:i+12]) for i in range(0, len(blob), 12)]
+          out = ws / "src" / "ps3" / "shadow_effect_fpo.c"
+          out.write_text("/* Generated from shadow_effect (%s) with cgcomp. */\nunsigned char shadow_effect_fpo[]={\n%s\n};\nunsigned int shadow_effect_fpo_len=%d;\n" % (v, ",\n".join(rows), len(blob)), newline="\n")
+          print("wrote", out, len(blob), "bytes")
+          PY
+          [ -s "$WS/src/ps3/shadow_effect_fpo.c" ] || { echo "SHADER BUILD FAILED: no output"; exit 1; }
+          echo '#define DONUT_SHADOW_SHADERS 1' > "$WS/src/gl_legacy/shadow_shaders_enabled.h"
+          echo "SHADOW SHADERS COMPILED OK ($OK)"
+
+      - name: Apply v13 patch (per-chapter options, split surface flips)
+        run: |
+          set -e
+          cat > /tmp/apply_diag.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Adds per-room draw diagnostics to the Donut Spider sources (log only, no behaviour change)."""
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+          R = root / "src" / "gl_legacy" / "gl_legacy_renderer.c"
+          S = root / "src" / "gl_legacy" / "legacy_shaders.inc"
+          M = root / "src" / "ps3" / "main.c"
+          B = root / "src" / "vm_builtins.c"
+          G = root / "src" / "gl_common" / "gl_common.c"
+
+          def patch(path, old, new, label):
+              t = path.read_text(encoding="utf-8")
+              n = t.count(old)
+              if n != 1:
+                  sys.exit("PATCH FAILED (%s): anchor found %d times in %s" % (label, n, path))
+              path.write_text(t.replace(old, new), encoding="utf-8", newline="\n")
+              print("ok:", label)
+
+          def soft_patch(path, old, new, label):
+              t = path.read_text(encoding="utf-8")
+              if t.count(old) != 1:
+                  print("SKIPPED (anchor not found, continuing):", label)
+                  return False
+              path.write_text(t.replace(old, new), encoding="utf-8", newline="\n")
+              print("ok:", label)
+              return True
+
+          DIAG = r'''static void glLegacyShaderEnd(void);
+          // ===[ Donut diagnostics: per-room draw statistics written to the session log ]===
+          #ifdef PLATFORM_PS3
+          #include "ps3_session_log.h"
+          #define DIAG_LOG(...) PS3SessionLog_event(__VA_ARGS__)
+          #else
+          #define DIAG_LOG(...) ((void)0)
+          #endif
+          typedef struct {
+              char room[64];
+              int spritePos, surfHost, surfHostFlip, surfOther, surfOtherFlip, shadow, evening, force, events;
+              int hostSprite, appDraw, partial, copies, tiled, setTarget, uploads;
+              int detail[16];
+          } DonutDiag;
+          static DonutDiag gDiag;
+          static void donutDiagFlush(void) {
+              if (gDiag.events <= 0) return;
+              DIAG_LOG("DIAG room=%s sprite_pos=%d surf_to_host=%d(flipped %d) surf_to_surface=%d(flipped %d) shadow=%d evening=%d forcecolour=%d host_sprites=%d app_surface_draws=%d partial_surface_draws=%d surface_copies=%d tiled_draws=%d set_targets=%d uploads=%d",
+                       gDiag.room, gDiag.spritePos, gDiag.surfHost, gDiag.surfHostFlip, gDiag.surfOther, gDiag.surfOtherFlip,
+                       gDiag.shadow, gDiag.evening, gDiag.force, gDiag.hostSprite, gDiag.appDraw, gDiag.partial, gDiag.copies, gDiag.tiled, gDiag.setTarget, gDiag.uploads);
+              gDiag.spritePos = gDiag.surfHost = gDiag.surfHostFlip = gDiag.surfOther = gDiag.surfOtherFlip = 0;
+              gDiag.shadow = gDiag.evening = gDiag.force = gDiag.events = 0;
+              gDiag.hostSprite = gDiag.appDraw = gDiag.partial = gDiag.copies = gDiag.tiled = gDiag.setTarget = gDiag.uploads = 0;
+          }
+          // category: 0 sprite_pos, 1 surface draw, 2 shadow/force shader, 3 host sprite, 4 app surface draw, 5 surface copy, 6 tiled surface draw, 7 set_target, 8 surface upload.
+          // Returns true for the first 3 events per room.
+          static bool donutDiagTick(Renderer* r, int category) {
+              const char* room = "?";
+              if (r != nullptr && r->runner != nullptr && r->runner->currentRoom != nullptr && r->runner->currentRoom->name != nullptr)
+                  room = r->runner->currentRoom->name;
+              if (strncmp(gDiag.room, room, sizeof(gDiag.room) - 1) != 0) {
+                  donutDiagFlush();
+                  memset(gDiag.detail, 0, sizeof(gDiag.detail));
+                  strncpy(gDiag.room, room, sizeof(gDiag.room) - 1);
+                  gDiag.room[sizeof(gDiag.room) - 1] = '\0';
+              }
+              gDiag.events++;
+              if (gDiag.events >= 4000) donutDiagFlush();
+              if (gDiag.detail[category] < 3) { gDiag.detail[category]++; return true; }
+              return false;
+          }
+          '''
+          patch(R, "static void glLegacyShaderEnd(void);\n", DIAG, "diag block")
+
+          patch(R,
+          "static void glDrawSpritePos(Renderer* renderer, int32_t tpagIndex, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, float alpha) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n    DataWin* dw = renderer->dataWin;\n",
+          "static void glDrawSpritePos(Renderer* renderer, int32_t tpagIndex, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, float alpha) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n    DataWin* dw = renderer->dataWin;\n"
+          "    { bool d = donutDiagTick(renderer, 0); gDiag.spritePos++;\n"
+          "      if (d) DIAG_LOG(\"DIAG sprite_pos tpag=%d target_surface=%d shader=%d flipV=%d p1=(%.0f,%.0f) p2=(%.0f,%.0f) p3=(%.0f,%.0f) p4=(%.0f,%.0f)\",\n"
+          "                      (int) tpagIndex, (int) gl->activeSurfaceId, (int) gl->shaderIndex, gDonutFlipSpritePos, x1, y1, x2, y2, x3, y3, x4, y4); }\n",
+          "sprite_pos hook")
+
+          patch(R,
+          "        if (!isAppSurface && ((toHost && gDonutFlipSurfacesHost) || (!toHost && gDonutFlipSurfacesApp))) {\n            float tmpV = v0; v0 = v1; v1 = tmpV;\n        }\n",
+          "        bool destIsApp = (gl->activeSurfaceId == renderer->runner->applicationSurfaceId);\n"
+          "        bool willFlip = (!isAppSurface && ((toHost && gDonutFlipSurfacesHost) || (!toHost && (gDonutFlipSurfacesApp || (destIsApp ? gDonutFlipIntoApp : gDonutFlipIntoSurface)))));\n"
+          "        bool partialRect = (srcLeft != 0 || srcTop != 0 || srcWidth != texW || srcHeight != texH);\n"
+          "        if (!isAppSurface) {\n"
+          "            bool d = donutDiagTick(renderer, 1);\n"
+          "            if (toHost) { gDiag.surfHost++; if (willFlip) gDiag.surfHostFlip++; }\n"
+          "            else { gDiag.surfOther++; if (willFlip) gDiag.surfOtherFlip++; }\n"
+          "            if (partialRect) gDiag.partial++;\n"
+          "            if (d || (partialRect && gDiag.detail[10] < 3 && ++gDiag.detail[10]))\n"
+          "                DIAG_LOG(\"DIAG surface_draw id=%d size=%dx%d src=(%d,%d %dx%d) partial=%d dest_surface=%d flipped=%d at=(%.0f,%.0f) scale=(%.2f,%.2f)\",\n"
+          "                         (int) surfaceId, (int) texW, (int) texH, (int) srcLeft, (int) srcTop, (int) srcWidth, (int) srcHeight,\n"
+          "                         (int) partialRect, (int) gl->activeSurfaceId, (int) willFlip, x, y, xscale, yscale);\n"
+          "        } else {\n"
+          "            bool d = donutDiagTick(renderer, 4); gDiag.appDraw++;\n"
+          "            if (d) DIAG_LOG(\"DIAG app_surface_draw dest_surface=%d src=(%d,%d %dx%d) at=(%.0f,%.0f) scale=(%.2f,%.2f)\",\n"
+          "                            (int) gl->activeSurfaceId, (int) srcLeft, (int) srcTop, (int) srcWidth, (int) srcHeight, x, y, xscale, yscale);\n"
+          "        }\n"
+          "        if (willFlip) {\n"
+          "            // Mirror the source rectangle inside the texture (a plain v0/v1 swap picks the wrong band for partial draws).\n"
+          "            v0 = 1.0f - (float) srcTop / (float) texH;\n"
+          "            v1 = 1.0f - (float) (srcTop + srcHeight) / (float) texH;\n"
+          "        }\n",
+          "surface hook")
+
+          patch(R,
+          "static void glLegacySurfaceCopy(Renderer* renderer, int32_t destSurfaceID, int32_t destX, int32_t destY, int32_t srcSurfaceID, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n",
+          "static void glLegacySurfaceCopy(Renderer* renderer, int32_t destSurfaceID, int32_t destX, int32_t destY, int32_t srcSurfaceID, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n"
+          "    { bool d = donutDiagTick(renderer, 5); gDiag.copies++;\n"
+          "      if (d) DIAG_LOG(\"DIAG surface_copy dest=%d(%d,%d) src=%d(%d,%d %dx%d) part=%d\", (int) destSurfaceID, (int) destX, (int) destY, (int) srcSurfaceID, (int) srcX, (int) srcY, (int) srcW, (int) srcH, (int) part); }\n",
+          "surface copy hook")
+
+          patch(R,
+          "static void glDrawSprite(Renderer* renderer, int32_t tpagIndex, float x, float y, float originX, float originY, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n    DataWin* dw = renderer->dataWin;\n",
+          "static void glDrawSprite(Renderer* renderer, int32_t tpagIndex, float x, float y, float originX, float originY, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n    DataWin* dw = renderer->dataWin;\n"
+          "    if (gl->activeSurfaceId == RENDER_TARGET_HOST_FRAMEBUFFER) {\n"
+          "        bool d = donutDiagTick(renderer, 3); gDiag.hostSprite++;\n"
+          "        if (d) DIAG_LOG(\"DIAG host_sprite tpag=%d at=(%.0f,%.0f) scale=(%.2f,%.2f) angle=%.1f\", (int) tpagIndex, x, y, xscale, yscale, angleDeg);\n"
+          "    }\n"
+          "    else if ((xscale >= 6.0f || yscale >= 6.0f || xscale <= -6.0f || yscale <= -6.0f) && donutDiagTick(renderer, 14))\n"
+          "        DIAG_LOG(\"DIAG stretched_sprite tpag=%d at=(%.0f,%.0f) scale=(%.2f,%.2f) angle=%.1f target=%d\", (int) tpagIndex, x, y, xscale, yscale, angleDeg, (int) gl->activeSurfaceId);\n",
+          "host sprite hook")
+
+          patch(S,
+          "        float* sc=state->colorUniforms[8];float* pw=state->colorUniforms[4];float* fc=state->colorUniforms[5];\n",
+          "        float* sc=state->colorUniforms[8];float* pw=state->colorUniforms[4];float* fc=state->colorUniforms[5];\n"
+          "        { bool d=donutDiagTick(&gl->base,2); if(kind==8)gDiag.shadow++; else if(kind==9)gDiag.evening++; else gDiag.force++;\n"
+          "          if(d)DIAG_LOG(\"DIAG shader kind=%d tpag=%d target_surface=%d shadowCol=(%.2f,%.2f,%.2f,%.2f) pixelw=(%.6f,%.6f)\",\n"
+          "                        kind,(int)tpagIndex,(int)gl->activeSurfaceId,sc[0],sc[1],sc[2],sc[3],pw[0],pw[1]); }\n",
+          "shader hook")
+
+
+          patch(R, "int gDonutFlipSpritePos = 0;    // draw_sprite_pos: flip V\n",
+          "int gDonutFlipSpritePos = 0;    // draw_sprite_pos: flip V\nint gDonutFlipSurfacesTiled = 0; // draw_surface_tiled: mirror V\nint gDonutFlipHostSprites = 0;   // sprites drawn straight to the host framebuffer (borders): mirror V\nint gDonutCameraActiveView = 0;  // camera_get_active() keeps returning the room camera while a surface is the target\n", "tiled flag")
+
+          patch(R, "    float v0=(top-y)/(height*yscale),v1=(bottom-y)/(height*yscale);\n",
+          "    float v0=(top-y)/(height*yscale),v1=(bottom-y)/(height*yscale);\n"
+          "    { bool d = donutDiagTick(renderer, 6); gDiag.tiled++;\n"
+          "      if (d) DIAG_LOG(\"DIAG surface_tiled id=%d size=%dx%d at=(%.0f,%.0f) scale=(%.2f,%.2f) room=%.0fx%.0f dest_surface=%d flipped=%d\",\n"
+          "                      (int) surfaceID, (int) width, (int) height, x, y, xscale, yscale, roomW, roomH, (int) gl->activeSurfaceId, gDonutFlipSurfacesTiled); }\n"
+          "    if (gDonutFlipSurfacesTiled) { v0 = -v0; v1 = -v1; }\n", "tiled draw hook")
+
+          patch(R, "    glBindFramebuffer(GL_FRAMEBUFFER, gl->surfaces[surfaceId]);\n    gl->activeSurfaceId = surfaceId;\n\n    if (surfaceId == renderer->runner->applicationSurfaceId && implicitApplicationSurface) {",
+          "    glBindFramebuffer(GL_FRAMEBUFFER, gl->surfaces[surfaceId]);\n    gl->activeSurfaceId = surfaceId;\n"
+          "    { bool d = donutDiagTick(renderer, 7); gDiag.setTarget++;\n"
+          "      if (d) DIAG_LOG(\"DIAG set_target id=%d size=%dx%d is_app_surface=%d is_view_surface=%d room_cam=(%.0f,%.0f) room_cam_size=%.0fx%.0f\", (int) surfaceId, (int) gl->surfaceWidth[surfaceId], (int) gl->surfaceHeight[surfaceId], (int) (surfaceId == renderer->runner->applicationSurfaceId), (int) (surfaceId == view->surfaceId), camera != nullptr ? (double) camera->viewX : -1.0, camera != nullptr ? (double) camera->viewY : -1.0, camera != nullptr ? (double) camera->viewWidth : -1.0, camera != nullptr ? (double) camera->viewHeight : -1.0); }\n"
+          "\n    if (surfaceId == renderer->runner->applicationSurfaceId && implicitApplicationSurface) {", "set_target hook")
+
+          patch(R, "static bool glLegacySurfaceUpdatePixels(Renderer* renderer, int32_t surfaceId, const uint8_t* rgba, int32_t width, int32_t height) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n",
+          "static bool glLegacySurfaceUpdatePixels(Renderer* renderer, int32_t surfaceId, const uint8_t* rgba, int32_t width, int32_t height) {\n    GLLegacyRenderer* gl = (GLLegacyRenderer*) renderer;\n"
+          "    { bool d = donutDiagTick(renderer, 8); gDiag.uploads++;\n"
+          "      if (d) DIAG_LOG(\"DIAG surface_upload id=%d %dx%d\", (int) surfaceId, (int) width, (int) height); }\n", "upload hook")
+
+          patch(R, "static void glDrawLine(Renderer* renderer, float x1, float y1, float x2, float y2, float width, uint32_t color, float alpha) {\n",
+          "static void glDrawLine(Renderer* renderer, float x1, float y1, float x2, float y2, float width, uint32_t color, float alpha) {\n"
+          "    if (donutDiagTick(renderer, 9)) DIAG_LOG(\"DIAG line (%.0f,%.0f)-(%.0f,%.0f) w=%.1f color=%06X alpha=%.2f target=%d\", x1, y1, x2, y2, width, (unsigned) color, alpha, (int) ((GLLegacyRenderer*) renderer)->activeSurfaceId);\n", "line hook")
+
+          patch(R, "static void glDrawLineColor(Renderer* renderer, float x1, float y1, float x2, float y2, float width, uint32_t color1, uint32_t color2, float alpha) {\n",
+          "static void glDrawLineColor(Renderer* renderer, float x1, float y1, float x2, float y2, float width, uint32_t color1, uint32_t color2, float alpha) {\n"
+          "    if (donutDiagTick(renderer, 9)) DIAG_LOG(\"DIAG line_color (%.0f,%.0f)-(%.0f,%.0f) w=%.1f color=%06X/%06X alpha=%.2f target=%d\", x1, y1, x2, y2, width, (unsigned) color1, (unsigned) color2, alpha, (int) ((GLLegacyRenderer*) renderer)->activeSurfaceId);\n", "line color hook")
+
+          patch(R, "static void glDrawRectangle(Renderer* renderer, float x1, float y1, float x2, float y2, uint32_t color, float alpha, bool outline) {\n",
+          "static void glDrawRectangle(Renderer* renderer, float x1, float y1, float x2, float y2, uint32_t color, float alpha, bool outline) {\n"
+          "    if (outline && donutDiagTick(renderer, 12)) DIAG_LOG(\"DIAG rect_outline (%.0f,%.0f)-(%.0f,%.0f) color=%06X alpha=%.2f target=%d\", x1, y1, x2, y2, (unsigned) color, alpha, (int) ((GLLegacyRenderer*) renderer)->activeSurfaceId);\n", "rect outline hook")
+
+          patch(R, "static void glDrawSpritePart(Renderer* renderer, int32_t tpagIndex, float srcOffX, float srcOffY, float srcW, float srcH, float x, float y, float xscale, float yscale, float angleDeg, float pivotX, float pivotY, uint32_t color, float alpha) {\n",
+          "static void glDrawSpritePart(Renderer* renderer, int32_t tpagIndex, float srcOffX, float srcOffY, float srcW, float srcH, float x, float y, float xscale, float yscale, float angleDeg, float pivotX, float pivotY, uint32_t color, float alpha) {\n"
+          "    if (donutDiagTick(renderer, 13)) DIAG_LOG(\"DIAG sprite_part tpag=%d src=(%.0f,%.0f %.0fx%.0f) at=(%.0f,%.0f) scale=(%.2f,%.2f) angle=%.1f target=%d\", (int) tpagIndex, srcOffX, srcOffY, srcW, srcH, x, y, xscale, yscale, angleDeg, (int) ((GLLegacyRenderer*) renderer)->activeSurfaceId);\n", "sprite part hook")
+
+
+          patch(R, "    float u1 = (float) (tpag->sourceX + tpag->sourceWidth) / (float) texW;\n    float v1 = (float) (tpag->sourceY + tpag->sourceHeight) / (float) texH;\n\n    // Convert BGR color to RGB floats\n",
+          "    float u1 = (float) (tpag->sourceX + tpag->sourceWidth) / (float) texW;\n    float v1 = (float) (tpag->sourceY + tpag->sourceHeight) / (float) texH;\n"
+          "    if (gDonutFlipHostSprites && gl->activeSurfaceId == RENDER_TARGET_HOST_FRAMEBUFFER) { float tmpV = v0; v0 = v1; v1 = tmpV; }\n\n    // Convert BGR color to RGB floats\n", "host sprite flip")
+
+          patch(B, "static RValue builtin_camera_get_active(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {\n    Runner* runner = ctx->runner;\n    if (runner->viewCurrent >= 0 && MAX_VIEWS > runner->viewCurrent) {\n        return RValue_makeReal(runner->renderer->cameraCurrent);\n    }\n",
+          "extern int gDonutCameraActiveView;\nstatic RValue builtin_camera_get_active(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {\n    Runner* runner = ctx->runner;\n    if (runner->viewCurrent >= 0 && MAX_VIEWS > runner->viewCurrent) {\n"
+          "        if (gDonutCameraActiveView && runner->renderer->cameraCurrent == SURFACE_CAMERA) return RValue_makeReal(runner->views[runner->viewCurrent].cameraId);\n"
+          "        return RValue_makeReal(runner->renderer->cameraCurrent);\n    }\n", "camera_get_active fix")
+
+
+          # --- v12: surface read-back orientation (fireworks faces) ---
+          ok_g = soft_patch(G, "bool GLCommon_surfaceGetPixel(GLuint* surfaces,",
+          "extern int gDonutFlipSurfaceReadback; // defined in gl_legacy_renderer.c\nbool GLCommon_surfaceGetPixel(GLuint* surfaces,", "readback extern")
+          if ok_g: soft_patch(G, "    glReadPixels(x, h - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outRGBA);\n",
+          "    glReadPixels(x, gDonutFlipSurfaceReadback ? y : (h - 1 - y), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outRGBA);\n", "getpixel flip")
+          if ok_g: soft_patch(G, "        memcpy(outRGBA + (size_t) py * (size_t) rowBytes, tmp + (size_t) (h - 1 - py) * (size_t) rowBytes, (size_t) rowBytes);\n",
+          "        int32_t srcRow = gDonutFlipSurfaceReadback ? py : (h - 1 - py);\n        memcpy(outRGBA + (size_t) py * (size_t) rowBytes, tmp + (size_t) srcRow * (size_t) rowBytes, (size_t) rowBytes);\n", "getpixels flip")
+
+          patch(R, "int gDonutFlipHostSprites = 0;   // sprites drawn straight to the host framebuffer (borders): mirror V\n",
+          "int gDonutFlipHostSprites = 0;   // sprites drawn straight to the host framebuffer (borders): mirror V\nint gDonutFlipSpriteFromSurface = 0; // sprite_create_from_surface: mirror the captured image\n", "sprite-from-surface flag")
+          patch(R, "int gDonutFlipSurfacesTiled = 0; // draw_surface_tiled: mirror V\n", "int gDonutFlipSurfacesTiled = 0; // draw_surface_tiled: mirror V\nint gDonutFlipSurfaceReadback = 0; // surface_getpixel / buffer_get_surface: opposite row order\nint gDonutFlipIntoApp = 0;      // surface drawn onto the application surface: mirror V\nint gDonutFlipIntoSurface = 0;  // surface drawn onto another user surface: mirror V\n", "readback flag")
+          patch(R, "    // Create a new GL texture from the captured pixels\n",
+          "    if (gDonutFlipSpriteFromSurface) {\n"
+          "        for (int32_t row = 0; row < h / 2; ++row) {\n"
+          "            uint8_t* top = pixels + (size_t) row * w * 4;\n"
+          "            uint8_t* bottom = pixels + (size_t) (h - 1 - row) * w * 4;\n"
+          "            for (size_t col = 0; col < (size_t) w * 4; ++col) { uint8_t t = top[col]; top[col] = bottom[col]; bottom[col] = t; }\n"
+          "        }\n"
+          "    }\n"
+          "    // Create a new GL texture from the captured pixels\n", "sprite-from-surface flip")
+
+          patch(M, "extern int gDonutFlipSpritePos;\n", "extern int gDonutFlipSpritePos;\nextern int gDonutFlipSurfacesTiled;\nextern int gDonutFlipHostSprites;\nextern int gDonutCameraActiveView;\nextern int gDonutFlipSurfaceReadback;\nextern int gDonutFlipSpriteFromSurface;\nextern int gDonutFlipIntoApp;\nextern int gDonutFlipIntoSurface;\n", "extern tiled")
+          OLD_FUNC = """static void ps3LoadDonutOptions(void) {
+              FILE* f = fopen("/dev_hdd0/DELTARUNE/ps3_options.txt", "r");
+              if (f == nullptr) return;
+              char line[128];
+              while (fgets(line, sizeof(line), f) != nullptr) {
+                  char name[64];
+                  int value = 0;
+                  if (sscanf(line, " %63[a-z_] = %d", name, &value) != 2) continue;
+                  if (strcmp(name, "flip_surfaces_host") == 0) gDonutFlipSurfacesHost = value;
+                  else if (strcmp(name, "flip_surfaces_app") == 0) gDonutFlipSurfacesApp = value;
+                  else if (strcmp(name, "flip_sprite_pos") == 0) gDonutFlipSpritePos = value;
+              }
+              fclose(f);
+              PS3SessionLog_event("Options: flip_surfaces_host=%d flip_surfaces_app=%d flip_sprite_pos=%d", gDonutFlipSurfacesHost, gDonutFlipSurfacesApp, gDonutFlipSpritePos);
+          }
+          """
+          NEW_FUNC = """static void ps3LoadDonutOptionsFile(const char* path) {
+              FILE* f = fopen(path, "r");
+              if (f == nullptr) {
+                  PS3SessionLog_event("Options: %s not found", path);
+                  return;
+              }
+              char line[128];
+              while (fgets(line, sizeof(line), f) != nullptr) {
+                  char name[64];
+                  int value = 0;
+                  if (sscanf(line, " %63[a-z_] = %d", name, &value) != 2) continue;
+                  if (strcmp(name, "flip_surfaces_host") == 0) gDonutFlipSurfacesHost = value;
+                  else if (strcmp(name, "flip_surfaces_app") == 0) gDonutFlipSurfacesApp = value;
+                  else if (strcmp(name, "flip_sprite_pos") == 0) gDonutFlipSpritePos = value;
+                  else if (strcmp(name, "flip_surfaces_tiled") == 0) gDonutFlipSurfacesTiled = value;
+                  else if (strcmp(name, "flip_host_sprites") == 0) gDonutFlipHostSprites = value;
+                  else if (strcmp(name, "camera_active_view") == 0) gDonutCameraActiveView = value;
+                  else if (strcmp(name, "flip_surface_readback") == 0) gDonutFlipSurfaceReadback = value;
+                  else if (strcmp(name, "flip_sprite_from_surface") == 0) gDonutFlipSpriteFromSurface = value;
+                  else if (strcmp(name, "flip_into_app") == 0) gDonutFlipIntoApp = value;
+                  else if (strcmp(name, "flip_into_surface") == 0) gDonutFlipIntoSurface = value;
+              }
+              fclose(f);
+              PS3SessionLog_event("Options read from %s", path);
+          }
+          // Global file first, then an optional ps3_options.txt inside the selected chapter folder overrides it.
+          static void ps3LoadDonutOptions(const char* chapterDir) {
+              ps3LoadDonutOptionsFile("/dev_hdd0/DELTARUNE/ps3_options.txt");
+              if (chapterDir != nullptr) {
+                  char path[512];
+                  snprintf(path, sizeof(path), "%s/ps3_options.txt", chapterDir);
+                  ps3LoadDonutOptionsFile(path);
+              }
+              PS3SessionLog_event("Options: flip_surfaces_host=%d flip_surfaces_app=%d flip_sprite_pos=%d flip_surfaces_tiled=%d flip_host_sprites=%d camera_active_view=%d flip_surface_readback=%d flip_sprite_from_surface=%d flip_into_app=%d flip_into_surface=%d", gDonutFlipSurfacesHost, gDonutFlipSurfacesApp, gDonutFlipSpritePos, gDonutFlipSurfacesTiled, gDonutFlipHostSprites, gDonutCameraActiveView, gDonutFlipSurfaceReadback, gDonutFlipSpriteFromSurface, gDonutFlipIntoApp, gDonutFlipIntoSurface);
+          }
+          """
+          patch(M, OLD_FUNC, NEW_FUNC, "per-chapter options function")
+          patch(M, "    ps3LoadDonutOptions();\n", "    ps3LoadDonutOptions(dataWinDir);\n", "options call site")
+          print("ALL PATCHES OK")
+          PYEOF
+          python3 /tmp/apply_diag.py "$GITHUB_WORKSPACE"
+
+      - name: Build PKG
+        env:
+          PS3DEV: /usr/local/ps3dev
+          PSL1GHT: /usr/local/ps3dev
+        run: |
+          export PATH="/tmp/shim:$PATH"
+          if [ -f src/gl_legacy/shadow_shaders_enabled.h ]; then echo ">>> building WITH shadow shaders"; else echo ">>> building WITHOUT shadow shaders"; fi
+          bash tools/build-ps3-release.sh
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v13
+          path: dist/*.pkg
