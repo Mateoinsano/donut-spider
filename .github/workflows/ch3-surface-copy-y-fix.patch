@@ -1,0 +1,35 @@
+--- a/src/gl_common/gl_common.c
++++ b/src/gl_common/gl_common.c
+@@ -103,11 +103,29 @@
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo);
+ 
+     if (part) {
+-        // GL Y is bottom-up; convert GML's top-down (srcX, srcY) source rect.
++#ifdef PLATFORM_PS3
++        // GML surface coordinates are top-down, while glBlitFramebuffer uses
++        // bottom-up framebuffer coordinates. Convert BOTH source and destination
++        // rectangles; converting only the source (or neither) copies the wrong
++        // strip of the application surface on PS3.
++        int32_t srcY0 = srcFboH - (srcY + srcH);
++        int32_t dstY0 = dstFboH - (dstY + srcH);
++#else
+         int32_t srcY0 = srcY;
+-        glBlitFramebuffer(srcX, srcY0, srcX + srcW, srcY0 + srcH, dstX, dstY, dstX + srcW, dstY + srcH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        int32_t dstY0 = dstY;
++#endif
++        glBlitFramebuffer(srcX, srcY0, srcX + srcW, srcY0 + srcH,
++                          dstX, dstY0, dstX + srcW, dstY0 + srcH,
++                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+     } else {
+-        glBlitFramebuffer(0, 0, srcFboW, srcFboH, dstX, dstY, dstX + srcFboW, dstY + srcFboH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++#ifdef PLATFORM_PS3
++        int32_t dstY0 = dstFboH - (dstY + srcFboH);
++#else
++        int32_t dstY0 = dstY;
++#endif
++        glBlitFramebuffer(0, 0, srcFboW, srcFboH,
++                          dstX, dstY0, dstX + srcFboW, dstY0 + srcFboH,
++                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+     }
+ 
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, originalFramebufferBinding);
