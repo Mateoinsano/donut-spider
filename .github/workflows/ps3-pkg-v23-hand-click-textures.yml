@@ -1,0 +1,229 @@
+name: Build PS3 PKG v23 (right stick + hand actions + texture selection)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v23
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install YAML parser
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml
+
+      - name: Apply v23 controls and texture selection; run known v18 build pipeline
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          cat > /tmp/run_v23_build.py <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          import yaml
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          source_workflow = root / ".github/workflows/ps3-pkg-v18.yml"
+          if not source_workflow.is_file():
+              sys.exit("ERROR: .github/workflows/ps3-pkg-v18.yml is missing; refusing to build without the known v18 pipeline.")
+
+          document = yaml.safe_load(source_workflow.read_text(encoding="utf-8"))
+          steps = document.get("jobs", {}).get("build-pkg", {}).get("steps", [])
+          if not steps:
+              sys.exit("ERROR: could not read the v18 build steps.")
+
+          def patch_once(path, old, new, label):
+              content = path.read_text(encoding="utf-8")
+              count = content.count(old)
+              if count != 1:
+                  sys.exit(f"PATCH FAILED ({label}): expected one anchor, found {count} in {path}")
+              path.write_text(content.replace(old, new, 1), encoding="utf-8", newline="\n")
+              print(f"PATCH OK: {label}", flush=True)
+
+          def apply_v23_patches():
+              pad_c = root / "src/ps3/ps3_pad.c"
+              main_c = root / "src/ps3/main.c"
+
+              # Preserve v22 right-stick axes on controller samples that omit them.
+              patch_once(
+                  pad_c,
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;\n",
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;\n"
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X]=128;\n"
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y]=128;\n",
+                  "initialize missing right-stick axis samples"
+              )
+
+              patch_once(
+                  main_c,
+                  "    bool lastInputValid = false;\n",
+                  "    bool lastInputValid = false;\n"
+                  "    bool rightStickMouseInitialized = false;\n"
+                  "    bool previousCrossMouseDown = false;\n"
+                  "    bool previousCircleMouseDown = false;\n",
+                  "right-stick and mouse-button state"
+              )
+
+              patch_once(
+                  main_c,
+                  "        RunnerGamepad_beginFrame(runner->gamepads);\n",
+                  "        RunnerGamepad_beginFrame(runner->gamepads);\n"
+                  "        if (runner->mouse != nullptr) RunnerMouse_beginFrame(runner->mouse);\n",
+                  "clear mouse edge states once per frame"
+              )
+
+              mouse_code = r'''        // v22: use the DualShock 3 right stick as the mouse pointer.
+                  // The left stick and existing keyboard mappings remain unchanged.
+                  if (controller.valid && runner->mouse != nullptr && runner->currentRoom != nullptr) {
+                      const int rightX = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] - 128;
+                      const int rightY = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] - 128;
+                      const double gameW = runner->renderGameW > 0 ? runner->renderGameW : runner->currentRoom->width;
+                      const double gameH = runner->renderGameH > 0 ? runner->renderGameH : runner->currentRoom->height;
+
+                      if (!rightStickMouseInitialized && gameW > 0.0 && gameH > 0.0) {
+                          runner->mouse->screenX = gameW * 0.5;
+                          runner->mouse->screenY = gameH * 0.5;
+                          runner->mouse->normalizedX = 0.5;
+                          runner->mouse->normalizedY = 0.5;
+                          rightStickMouseInitialized = true;
+                      }
+
+                      if (rightStickMouseInitialized) {
+                          const int deadzone = 22;
+                          const double speed = 5.0;
+                          double moveX = 0.0;
+                          double moveY = 0.0;
+                          if (rightX > deadzone) moveX = (double)(rightX - deadzone) / (127 - deadzone);
+                          else if (rightX < -deadzone) moveX = (double)(rightX + deadzone) / (127 - deadzone);
+                          if (rightY > deadzone) moveY = (double)(rightY - deadzone) / (127 - deadzone);
+                          else if (rightY < -deadzone) moveY = (double)(rightY + deadzone) / (127 - deadzone);
+                          runner->mouse->screenX += moveX * speed;
+                          runner->mouse->screenY += moveY * speed;
+                          if (runner->mouse->screenX < 0.0) runner->mouse->screenX = 0.0;
+                          if (runner->mouse->screenY < 0.0) runner->mouse->screenY = 0.0;
+                          if (runner->mouse->screenX > gameW - 1.0) runner->mouse->screenX = gameW - 1.0;
+                          if (runner->mouse->screenY > gameH - 1.0) runner->mouse->screenY = gameH - 1.0;
+                          runner->mouse->normalizedX = runner->mouse->screenX / gameW;
+                          runner->mouse->normalizedY = runner->mouse->screenY / gameH;
+                      }
+                  }
+
+                  // v23: physical CROSS (X) performs a real left mouse click.
+                  // This drives GameMaker mouse press/held/release events so the hand can
+                  // select, grab and interact with objects that listen for left-click.
+                  // CIRCLE is also exposed as right-click for games that use that action.
+                  if (runner->mouse != nullptr) {
+                      const unsigned buttons = controller.valid
+                          ? (unsigned)controller.data.button[PAD_BUTTON_OFFSET_DIGITAL2] : 0;
+                      const bool crossDown = controller.valid && !controller.suppressConfirm &&
+                          ((buttons & PAD_CTRL_CROSS) != 0);
+                      const bool circleDown = controller.valid &&
+                          ((buttons & PAD_CTRL_CIRCLE) != 0);
+
+                      if (crossDown && !previousCrossMouseDown)
+                          RunnerMouse_onButtonDown(runner->mouse, GML_MB_LEFT);
+                      else if (!crossDown && previousCrossMouseDown)
+                          RunnerMouse_onButtonUp(runner->mouse, GML_MB_LEFT);
+
+                      if (circleDown && !previousCircleMouseDown)
+                          RunnerMouse_onButtonDown(runner->mouse, GML_MB_RIGHT);
+                      else if (!circleDown && previousCircleMouseDown)
+                          RunnerMouse_onButtonUp(runner->mouse, GML_MB_RIGHT);
+
+                      previousCrossMouseDown = crossDown;
+                      previousCircleMouseDown = circleDown;
+                  }
+              '''
+              patch_once(
+                  main_c,
+                  "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n",
+                  "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n" + mouse_code + "\n",
+                  "right stick pointer plus CROSS left-click and CIRCLE right-click"
+              )
+
+              # Choose the newest base-name bundle when both case variants exist.
+              # The old backup files named *.old are deliberately never considered.
+              old_block = '''    // The official preprocessor emits uppercase TEXTURES.BIN. Accept the old
+              // lowercase spelling as well for bundles made by earlier development builds.
+              char* texturesBinPath = joinPath(dataWinDir, "TEXTURES.BIN");
+              if (!regularFileExists(texturesBinPath)) {
+                  free(texturesBinPath);
+                  texturesBinPath = joinPath(dataWinDir, "textures.bin");
+              }
+          '''
+              new_block = '''    // v23: if both case variants exist, select the most recently written one.
+              // This avoids silently preferring a stale uppercase/lowercase bundle.
+              // Backup files such as TEXTURES.BIN.old are never candidates.
+              char* texturesUpperPath = joinPath(dataWinDir, "TEXTURES.BIN");
+              char* texturesLowerPath = joinPath(dataWinDir, "textures.bin");
+              struct stat upperStat, lowerStat;
+              bool upperExists = stat(texturesUpperPath, &upperStat) == 0 && S_ISREG(upperStat.st_mode);
+              bool lowerExists = stat(texturesLowerPath, &lowerStat) == 0 && S_ISREG(lowerStat.st_mode);
+              char* texturesBinPath = nullptr;
+              if (upperExists && lowerExists) {
+                  // Prefer lowercase on equal timestamps; it is the spelling emitted by
+                  // the current preprocessing workflow used for the chapter bundles.
+                  texturesBinPath = safeStrdup(lowerStat.st_mtime >= upperStat.st_mtime ? texturesLowerPath : texturesUpperPath);
+                  PS3SessionLog_event("TEXTURE_BUNDLE both variants upper_mtime=%lu lower_mtime=%lu selected=%s",
+                      (unsigned long)upperStat.st_mtime, (unsigned long)lowerStat.st_mtime, texturesBinPath);
+              } else if (lowerExists) {
+                  texturesBinPath = safeStrdup(texturesLowerPath);
+                  PS3SessionLog_event("TEXTURE_BUNDLE selected=%s", texturesBinPath);
+              } else if (upperExists) {
+                  texturesBinPath = safeStrdup(texturesUpperPath);
+                  PS3SessionLog_event("TEXTURE_BUNDLE selected=%s", texturesBinPath);
+              } else {
+                  texturesBinPath = safeStrdup(texturesUpperPath);
+                  PS3SessionLog_event("TEXTURE_BUNDLE no base-name bundle found; attempted=%s", texturesBinPath);
+              }
+              free(texturesUpperPath);
+              free(texturesLowerPath);
+          '''
+              patch_once(main_c, old_block, new_block, "select newest TEXTURES.BIN variant and log selection")
+
+          build_started = False
+          for index, step in enumerate(steps):
+              name = step.get("name", f"v18 step {index + 1}")
+              if name == "Build PKG":
+                  apply_v23_patches()
+                  build_started = True
+
+              command = step.get("run")
+              if command is None:
+                  continue
+
+              print(f"\n===== Running original v18 step: {name} =====", flush=True)
+              env = os.environ.copy()
+              for key, value in (step.get("env") or {}).items():
+                  env[str(key)] = str(value)
+              cwd_value = step.get("working-directory")
+              cwd = root if not cwd_value else (root / cwd_value)
+              result = subprocess.run(
+                  ["bash", "-e", "-o", "pipefail", "-c", command],
+                  cwd=str(cwd), env=env
+              )
+              if result.returncode != 0:
+                  if step.get("continue-on-error", False):
+                      print(f"WARNING: optional step failed and is being skipped: {name}", flush=True)
+                      continue
+                  sys.exit(result.returncode)
+
+          if not build_started:
+              sys.exit("ERROR: the expected v18 'Build PKG' step was not found.")
+          print("\nAll v18 build steps and v23 patches completed.", flush=True)
+          PY
+
+          python3 /tmp/run_v23_build.py
+
+      - name: Upload v23 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v23-hand-click-textures
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
