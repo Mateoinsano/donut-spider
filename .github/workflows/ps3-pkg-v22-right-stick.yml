@@ -1,0 +1,108 @@
+name: Build PS3 PKG v22 (right-stick mouse pointer)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  prepare-and-build:
+    name: Apply right-stick pointer fix and launch PS3 PKG build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply PS3 right-stick mouse pointer fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Keep short/incomplete controller samples centered on the right stick.
+          pad = Path("src/ps3/ps3_pad.c")
+          s = pad.read_text(encoding="utf-8")
+          old = '        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;\n'
+          new = old + '        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X]=128;\n'
+          new += '        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y]=128;\n'
+          if s.count(old) != 1:
+              raise SystemExit("PATCH FAILED: PS3 pad axis anchor was not unique")
+          pad.write_text(s.replace(old, new), encoding="utf-8", newline="\n")
+
+          # Feed the right analog stick into the runner's existing mouse coordinates.
+          main = Path("src/ps3/main.c")
+          s = main.read_text(encoding="utf-8")
+          state_anchor = "    bool lastInputValid = false;\n"
+          state_new = state_anchor + "    bool rightStickMouseInitialized = false;\n"
+          if s.count(state_anchor) != 1:
+              raise SystemExit("PATCH FAILED: main-loop state anchor was not unique")
+          s = s.replace(state_anchor, state_new)
+
+          input_anchor = (
+              "        PS3Pad_poll(&controller);\n"
+              "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n"
+          )
+          input_new = input_anchor + """
+                  // Right stick controls the in-game mouse pointer. The left stick
+                  // and existing button mappings remain unchanged.
+                  if (controller.valid && runner->currentRoom != nullptr) {
+                      double mouseW = runner->renderGameW > 0 ? runner->renderGameW : runner->currentRoom->width;
+                      double mouseH = runner->renderGameH > 0 ? runner->renderGameH : runner->currentRoom->height;
+                      if (mouseW > 0.0 && mouseH > 0.0) {
+                          if (!rightStickMouseInitialized) {
+                              runner->mouse->screenX = mouseW * 0.5;
+                              runner->mouse->screenY = mouseH * 0.5;
+                              rightStickMouseInitialized = true;
+                          }
+                          int rightX = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] - 128;
+                          int rightY = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] - 128;
+                          const int deadzone = 22;
+                          const double pointerSpeed = 10.0;
+                          if (rightX > deadzone || rightX < -deadzone)
+                              runner->mouse->screenX += ((double)rightX / 127.0) * pointerSpeed;
+                          if (rightY > deadzone || rightY < -deadzone)
+                              runner->mouse->screenY += ((double)rightY / 127.0) * pointerSpeed;
+                          if (runner->mouse->screenX < 0.0) runner->mouse->screenX = 0.0;
+                          if (runner->mouse->screenY < 0.0) runner->mouse->screenY = 0.0;
+                          if (runner->mouse->screenX > mouseW - 1.0) runner->mouse->screenX = mouseW - 1.0;
+                          if (runner->mouse->screenY > mouseH - 1.0) runner->mouse->screenY = mouseH - 1.0;
+                          runner->mouse->normalizedX = runner->mouse->screenX / mouseW;
+                          runner->mouse->normalizedY = runner->mouse->screenY / mouseH;
+                      }
+                  }
+          """
+          if s.count(input_anchor) != 1:
+              raise SystemExit("PATCH FAILED: PS3 input poll anchor was not unique")
+          s = s.replace(input_anchor, input_new)
+          main.write_text(s, encoding="utf-8", newline="\n")
+          print("Right-stick mouse pointer patch applied.")
+          PY
+
+      - name: Commit the patched source on a separate branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="fix/ps3-right-stick-${GITHUB_RUN_ID}"
+          git checkout -b "$BRANCH"
+          git add src/ps3/ps3_pad.c src/ps3/main.c
+          git commit -m "Add PS3 right-stick mouse pointer control"
+          git push origin "$BRANCH"
+          echo "SOURCE_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          echo "Patched source pushed to $BRANCH"
+
+      - name: Launch the existing PS3 PKG v18 toolchain on the patched branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run ps3-pkg-v18.yml --ref "$SOURCE_BRANCH"
+          echo "Dispatched ps3-pkg-v18.yml using branch: $SOURCE_BRANCH"
