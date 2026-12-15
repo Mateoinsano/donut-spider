@@ -3,106 +3,157 @@ name: Build PS3 PKG v22 (right-stick mouse pointer)
 on:
   workflow_dispatch:
 
-permissions:
-  contents: write
-  actions: write
-
 jobs:
-  prepare-and-build:
-    name: Apply right-stick pointer fix and launch PS3 PKG build
-    runs-on: ubuntu-latest
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v22
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
-      - name: Apply PS3 right-stick mouse pointer fix
-        shell: bash
+      - name: Install YAML parser
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
+          apt-get update
+          apt-get install -y python3-yaml
+
+      - name: Apply v18 build pipeline and v22 right-stick patch
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          cat > /tmp/run_v22_build.py <<'PY'
+          import os
+          import subprocess
+          import sys
           from pathlib import Path
+          import yaml
 
-          # Keep short/incomplete controller samples centered on the right stick.
-          pad = Path("src/ps3/ps3_pad.c")
-          s = pad.read_text(encoding="utf-8")
-          old = '        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;\n'
-          new = old + '        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X]=128;\n'
-          new += '        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y]=128;\n'
-          if s.count(old) != 1:
-              raise SystemExit("PATCH FAILED: PS3 pad axis anchor was not unique")
-          pad.write_text(s.replace(old, new), encoding="utf-8", newline="\n")
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          source_workflow = root / ".github/workflows/ps3-pkg-v18.yml"
+          if not source_workflow.is_file():
+              sys.exit("ERROR: .github/workflows/ps3-pkg-v18.yml is missing; refusing to build without the known v18 pipeline.")
 
-          # Feed the right analog stick into the runner's existing mouse coordinates.
-          main = Path("src/ps3/main.c")
-          s = main.read_text(encoding="utf-8")
-          state_anchor = "    bool lastInputValid = false;\n"
-          state_new = state_anchor + "    bool rightStickMouseInitialized = false;\n"
-          if s.count(state_anchor) != 1:
-              raise SystemExit("PATCH FAILED: main-loop state anchor was not unique")
-          s = s.replace(state_anchor, state_new)
+          document = yaml.safe_load(source_workflow.read_text(encoding="utf-8"))
+          steps = document.get("jobs", {}).get("build-pkg", {}).get("steps", [])
+          if not steps:
+              sys.exit("ERROR: could not read the v18 build steps.")
 
-          input_anchor = (
-              "        PS3Pad_poll(&controller);\n"
-              "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n"
-          )
-          input_new = input_anchor + """
-                  // Right stick controls the in-game mouse pointer. The left stick
-                  // and existing button mappings remain unchanged.
-                  if (controller.valid && runner->currentRoom != nullptr) {
-                      double mouseW = runner->renderGameW > 0 ? runner->renderGameW : runner->currentRoom->width;
-                      double mouseH = runner->renderGameH > 0 ? runner->renderGameH : runner->currentRoom->height;
-                      if (mouseW > 0.0 && mouseH > 0.0) {
-                          if (!rightStickMouseInitialized) {
-                              runner->mouse->screenX = mouseW * 0.5;
-                              runner->mouse->screenY = mouseH * 0.5;
-                              rightStickMouseInitialized = true;
-                          }
-                          int rightX = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] - 128;
-                          int rightY = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] - 128;
+          def patch_once(path, old, new, label):
+              content = path.read_text(encoding="utf-8")
+              count = content.count(old)
+              if count != 1:
+                  sys.exit(f"PATCH FAILED ({label}): expected one anchor, found {count} in {path}")
+              path.write_text(content.replace(old, new, 1), encoding="utf-8", newline="\n")
+              print(f"PATCH OK: {label}", flush=True)
+
+          def apply_right_stick_patch():
+              pad_c = root / "src/ps3/ps3_pad.c"
+              main_c = root / "src/ps3/main.c"
+
+              patch_once(
+                  pad_c,
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;\n",
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;\n"
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X]=128;\n"
+                  "        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y]=128;\n",
+                  "initialize missing right-stick axis samples"
+              )
+
+              patch_once(
+                  main_c,
+                  "    bool lastInputValid = false;\n",
+                  "    bool lastInputValid = false;\n"
+                  "    bool rightStickMouseInitialized = false;\n",
+                  "right-stick cursor initialization state"
+              )
+
+              mouse_code = r'''
+                  // v22: use the DualShock 3 right stick as the mouse pointer.
+                  // The left stick and all existing button mappings remain unchanged.
+                  if (controller.valid && runner->mouse != nullptr && runner->currentRoom != nullptr) {
+                      const int rightX = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] - 128;
+                      const int rightY = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] - 128;
+                      const double gameW = runner->renderGameW > 0 ? runner->renderGameW : runner->currentRoom->width;
+                      const double gameH = runner->renderGameH > 0 ? runner->renderGameH : runner->currentRoom->height;
+
+                      if (!rightStickMouseInitialized && gameW > 0.0 && gameH > 0.0) {
+                          runner->mouse->screenX = gameW * 0.5;
+                          runner->mouse->screenY = gameH * 0.5;
+                          runner->mouse->normalizedX = 0.5;
+                          runner->mouse->normalizedY = 0.5;
+                          rightStickMouseInitialized = true;
+                      }
+
+                      if (rightStickMouseInitialized) {
                           const int deadzone = 22;
-                          const double pointerSpeed = 10.0;
-                          if (rightX > deadzone || rightX < -deadzone)
-                              runner->mouse->screenX += ((double)rightX / 127.0) * pointerSpeed;
-                          if (rightY > deadzone || rightY < -deadzone)
-                              runner->mouse->screenY += ((double)rightY / 127.0) * pointerSpeed;
+                          const double speed = 5.0;
+                          double moveX = 0.0;
+                          double moveY = 0.0;
+
+                          if (rightX > deadzone) moveX = (double)(rightX - deadzone) / (127 - deadzone);
+                          else if (rightX < -deadzone) moveX = (double)(rightX + deadzone) / (127 - deadzone);
+                          if (rightY > deadzone) moveY = (double)(rightY - deadzone) / (127 - deadzone);
+                          else if (rightY < -deadzone) moveY = (double)(rightY + deadzone) / (127 - deadzone);
+
+                          runner->mouse->screenX += moveX * speed;
+                          runner->mouse->screenY += moveY * speed;
+
                           if (runner->mouse->screenX < 0.0) runner->mouse->screenX = 0.0;
                           if (runner->mouse->screenY < 0.0) runner->mouse->screenY = 0.0;
-                          if (runner->mouse->screenX > mouseW - 1.0) runner->mouse->screenX = mouseW - 1.0;
-                          if (runner->mouse->screenY > mouseH - 1.0) runner->mouse->screenY = mouseH - 1.0;
-                          runner->mouse->normalizedX = runner->mouse->screenX / mouseW;
-                          runner->mouse->normalizedY = runner->mouse->screenY / mouseH;
+                          if (runner->mouse->screenX > gameW - 1.0) runner->mouse->screenX = gameW - 1.0;
+                          if (runner->mouse->screenY > gameH - 1.0) runner->mouse->screenY = gameH - 1.0;
+
+                          runner->mouse->normalizedX = runner->mouse->screenX / gameW;
+                          runner->mouse->normalizedY = runner->mouse->screenY / gameH;
                       }
                   }
-          """
-          if s.count(input_anchor) != 1:
-              raise SystemExit("PATCH FAILED: PS3 input poll anchor was not unique")
-          s = s.replace(input_anchor, input_new)
-          main.write_text(s, encoding="utf-8", newline="\n")
-          print("Right-stick mouse pointer patch applied.")
+              '''
+              patch_once(
+                  main_c,
+                  "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n",
+                  "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n" + mouse_code + "\n",
+                  "right stick controls mouse pointer"
+              )
+
+          build_started = False
+          for index, step in enumerate(steps):
+              name = step.get("name", f"v18 step {index + 1}")
+              if name == "Build PKG":
+                  apply_right_stick_patch()
+                  build_started = True
+
+              command = step.get("run")
+              if command is None:
+                  continue
+
+              print(f"\n===== Running original v18 step: {name} =====", flush=True)
+              env = os.environ.copy()
+              for key, value in (step.get("env") or {}).items():
+                  env[str(key)] = str(value)
+
+              cwd_value = step.get("working-directory")
+              cwd = root if not cwd_value else (root / cwd_value)
+              result = subprocess.run(
+                  ["bash", "-e", "-o", "pipefail", "-c", command],
+                  cwd=str(cwd),
+                  env=env
+              )
+              if result.returncode != 0:
+                  if step.get("continue-on-error", False):
+                      print(f"WARNING: optional step failed and is being skipped: {name}", flush=True)
+                      continue
+                  sys.exit(result.returncode)
+
+          if not build_started:
+              sys.exit("ERROR: the expected v18 'Build PKG' step was not found.")
+          print("\nAll v18 build steps and the v22 input patch completed.", flush=True)
           PY
 
-      - name: Commit the patched source on a separate branch
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          BRANCH="fix/ps3-right-stick-${GITHUB_RUN_ID}"
-          git checkout -b "$BRANCH"
-          git add src/ps3/ps3_pad.c src/ps3/main.c
-          git commit -m "Add PS3 right-stick mouse pointer control"
-          git push origin "$BRANCH"
-          echo "SOURCE_BRANCH=$BRANCH" >> "$GITHUB_ENV"
-          echo "Patched source pushed to $BRANCH"
+          python3 /tmp/run_v22_build.py
 
-      - name: Launch the existing PS3 PKG v18 toolchain on the patched branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh workflow run ps3-pkg-v18.yml --ref "$SOURCE_BRANCH"
-          echo "Dispatched ps3-pkg-v18.yml using branch: $SOURCE_BRANCH"
+      - name: Upload v22 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v22
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
