@@ -37,6 +37,8 @@ void PS3Pad_poll(PS3PadState* pad) {
     if (data.len>PAD_BUTTON_OFFSET_DIGITAL2) {
         if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X]=128;
         if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;
+        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X]=128;
+        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y]=128;
         pad->data=data;pad->valid=true;
     }
 }

@@ -446,6 +446,7 @@ int main(int argc, char* argv[]) {
     int lastInputPort = -2;
     int32_t lastInputError = 0;
     bool lastInputValid = false;
+    bool rightStickMouseInitialized = false;
     bool firstInputLogged = false;
     while (!shouldExit && !runner->shouldExit) {
         // Clear last frame's pressed/released state, then poll new input events
@@ -463,6 +464,34 @@ int main(int argc, char* argv[]) {
 
         PS3Pad_poll(&controller);
         PS3Pad_updateKeyboard(&controller, runner->keyboard);
+
+        // Right stick controls the in-game mouse pointer. The left stick
+        // and existing button mappings remain unchanged.
+        if (controller.valid && runner->currentRoom != nullptr) {
+            double mouseW = runner->renderGameW > 0 ? runner->renderGameW : runner->currentRoom->width;
+            double mouseH = runner->renderGameH > 0 ? runner->renderGameH : runner->currentRoom->height;
+            if (mouseW > 0.0 && mouseH > 0.0) {
+                if (!rightStickMouseInitialized) {
+                    runner->mouse->screenX = mouseW * 0.5;
+                    runner->mouse->screenY = mouseH * 0.5;
+                    rightStickMouseInitialized = true;
+                }
+                int rightX = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] - 128;
+                int rightY = (int)controller.data.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] - 128;
+                const int deadzone = 22;
+                const double pointerSpeed = 10.0;
+                if (rightX > deadzone || rightX < -deadzone)
+                    runner->mouse->screenX += ((double)rightX / 127.0) * pointerSpeed;
+                if (rightY > deadzone || rightY < -deadzone)
+                    runner->mouse->screenY += ((double)rightY / 127.0) * pointerSpeed;
+                if (runner->mouse->screenX < 0.0) runner->mouse->screenX = 0.0;
+                if (runner->mouse->screenY < 0.0) runner->mouse->screenY = 0.0;
+                if (runner->mouse->screenX > mouseW - 1.0) runner->mouse->screenX = mouseW - 1.0;
+                if (runner->mouse->screenY > mouseH - 1.0) runner->mouse->screenY = mouseH - 1.0;
+                runner->mouse->normalizedX = runner->mouse->screenX / mouseW;
+                runner->mouse->normalizedY = runner->mouse->screenY / mouseH;
+            }
+        }
         if (controller.port != lastInputPort || controller.error != lastInputError || controller.valid != lastInputValid) {
             PS3SessionLog_event("INPUT controller port=%d valid=%d error=0x%08X",
                                 controller.port, controller.valid, (unsigned)controller.error);
