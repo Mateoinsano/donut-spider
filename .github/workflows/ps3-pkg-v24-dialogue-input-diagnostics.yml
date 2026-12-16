@@ -34,7 +34,7 @@ jobs:
           if target is None:
               raise SystemExit('Could not find the known v23 build runner; refusing to build.')
           script = target['run']
-          anchor = '              # Preserve v22 right-stick axes on controller samples that omit them.\n'
+          anchor = '    # Preserve v22 right-stick axes on controller samples that omit them.\n'
           if script.count(anchor) != 1:
               raise SystemExit('Could not locate the v23 patch insertion point exactly once.')
 
