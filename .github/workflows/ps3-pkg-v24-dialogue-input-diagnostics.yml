@@ -137,7 +137,7 @@ jobs:
               )
 
           '''
-          patch = textwrap.indent(textwrap.dedent(patch), '              ')
+          patch = textwrap.indent(textwrap.dedent(patch), '    ')
           upgraded = script.replace(anchor, patch + anchor, 1)
           env = os.environ.copy()
           result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', upgraded], env=env)
