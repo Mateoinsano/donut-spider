@@ -1,0 +1,179 @@
+name: Build PS3 PKG v25 (JSON diagnostics + v24 controls)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v25
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install workflow helper tools
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml curl
+
+      - name: Preserve v24 controls and add precise JSON diagnostics
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          curl -fL https://raw.githubusercontent.com/Mateoinsano/donut-spider/main/.github/workflows/ps3-pkg-v23-hand-click-textures.yml -o /tmp/v23.yml
+          cat > /tmp/upgrade_v25.py <<'PY'
+          import os
+          import subprocess
+          import textwrap
+          import yaml
+          from pathlib import Path
+
+          doc = yaml.safe_load(Path('/tmp/v23.yml').read_text(encoding='utf-8'))
+          steps = doc.get('jobs', {}).get('build-pkg', {}).get('steps', [])
+          target = next((s for s in steps if 'run_v23_build.py' in s.get('run', '')), None)
+          if target is None:
+              raise SystemExit('Could not find the known v23 build runner; refusing to build.')
+          script = target['run']
+          anchor = '    # Preserve v22 right-stick axes on controller samples that omit them.\n'
+          if script.count(anchor) != 1:
+              raise SystemExit('Could not locate the v23 patch insertion point exactly once.')
+
+          patch = r'''
+              pad_h = root / "src/ps3/ps3_pad.h"
+              vm_c = root / "src/vm_builtins.c"
+              pad_c = root / "src/ps3/ps3_pad.c"
+              json_c = root / "src/json_reader.c"
+
+              patch_once(pad_h, '#include "runner_keyboard.h"\n',
+                  '#include "runner_keyboard.h"\n#include "runner_gamepad.h"\n',
+                  "include internal gamepad state")
+              patch_once(pad_c, '#include "ps3_stick.h"\n',
+                  '#include "ps3_stick.h"\n#include <stdio.h>\n',
+                  "include snprintf declaration")
+
+              pad_source = pad_c.read_text(encoding="utf-8")
+              if "void PS3Pad_updateGamepad(" in pad_source:
+                  sys.exit("PATCH FAILED: gamepad updater already exists")
+              gamepad_function = r"""
+              void PS3Pad_updateGamepad(PS3PadState* pad, RunnerGamepadState* gamepads) {
+                  if (gamepads == NULL) return;
+                  GamepadSlot* slot = &gamepads->slots[0];
+                  bool down[GP_BUTTON_COUNT] = {0};
+                  float axes[GP_AXIS_COUNT] = {0};
+                  if (pad->valid) {
+                      unsigned d1 = pad->data.button[PAD_BUTTON_OFFSET_DIGITAL1];
+                      unsigned d2 = pad->data.button[PAD_BUTTON_OFFSET_DIGITAL2];
+                      down[0] = (d2 & PAD_CTRL_CROSS) != 0;
+                      down[1] = (d2 & PAD_CTRL_CIRCLE) != 0;
+                      down[2] = (d2 & PAD_CTRL_TRIANGLE) != 0;
+                      down[3] = (d2 & PAD_CTRL_SQUARE) != 0;
+                      down[4] = (d2 & PAD_CTRL_L1) != 0;
+                      down[5] = (d2 & PAD_CTRL_R1) != 0;
+                      down[6] = (d2 & PAD_CTRL_L2) != 0;
+                      down[7] = (d2 & PAD_CTRL_R2) != 0;
+                      down[8] = (d1 & PAD_CTRL_SELECT) != 0;
+                      down[9] = (d1 & PAD_CTRL_START) != 0;
+                      down[12] = (d1 & PAD_CTRL_UP) != 0;
+                      down[13] = (d1 & PAD_CTRL_DOWN) != 0;
+                      down[14] = (d1 & PAD_CTRL_LEFT) != 0;
+                      down[15] = (d1 & PAD_CTRL_RIGHT) != 0;
+                      const int offsets[GP_AXIS_COUNT] = {
+                          PAD_BUTTON_OFFSET_ANALOG_LEFT_X, PAD_BUTTON_OFFSET_ANALOG_LEFT_Y,
+                          PAD_BUTTON_OFFSET_ANALOG_RIGHT_X, PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y
+                      };
+                      for (int a = 0; a < GP_AXIS_COUNT; ++a) {
+                          axes[a] = ((float)pad->data.button[offsets[a]] - 128.0f) / 127.0f;
+                          if (axes[a] < -1.0f) axes[a] = -1.0f;
+                          if (axes[a] > 1.0f) axes[a] = 1.0f;
+                      }
+                  }
+                  slot->connected = pad->valid;
+                  slot->jid = pad->valid ? pad->port : -1;
+                  if (pad->valid) {
+                      snprintf(slot->description, sizeof(slot->description), "DualShock 3 (PS3)");
+                      snprintf(slot->guid, sizeof(slot->guid), "ps3-dualshock3");
+                      gamepads->connectedCount = 1;
+                  } else {
+                      slot->description[0] = '\0';
+                      slot->guid[0] = '\0';
+                      gamepads->connectedCount = 0;
+                  }
+                  for (int b = 0; b < GP_BUTTON_COUNT; ++b) {
+                      bool previous = slot->buttonDown[b];
+                      slot->buttonDownPrev[b] = previous;
+                      slot->buttonDown[b] = down[b];
+                      slot->buttonPressed[b] = down[b] && !previous;
+                      slot->buttonReleased[b] = !down[b] && previous;
+                      slot->buttonValue[b] = down[b] ? 1.0f : 0.0f;
+                  }
+                  for (int a = 0; a < GP_AXIS_COUNT; ++a) slot->axisValue[a] = axes[a];
+              }
+              """
+              pad_c.write_text(pad_source.rstrip() + "\n" + gamepad_function + "\n", encoding="utf-8", newline="\n")
+              print("PATCH OK: DualShock -> GameMaker gamepad state", flush=True)
+
+              patch_once(
+                  pad_h,
+                  "void PS3Pad_updateKeyboard(PS3PadState* pad,RunnerKeyboardState* keyboard);\n",
+                  "void PS3Pad_updateKeyboard(PS3PadState* pad,RunnerKeyboardState* keyboard);\n"
+                  "void PS3Pad_updateGamepad(PS3PadState* pad,RunnerGamepadState* gamepads);\n",
+                  "declare gamepad update"
+              )
+              patch_once(
+                  main_c,
+                  "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n",
+                  "        PS3Pad_updateKeyboard(&controller, runner->keyboard);\n"
+                  "        PS3Pad_updateGamepad(&controller, runner->gamepads);\n",
+                  "feed controller into GameMaker gamepad API"
+              )
+              patch_once(
+                  vm_c,
+                  "    file.contentLen = (int32_t) strlen(content);\n",
+                  "    file.contentLen = (int32_t) strlen(content);\n"
+                  "    if ((strstr(path, \"lang\") != NULL || strstr(path, \"LANG\") != NULL) &&\n"
+                  "        (strstr(path, \".json\") != NULL || strstr(path, \".JSON\") != NULL)) {\n"
+                  "        fprintf(stderr, \"LANG_DIAG text_open path=%s bytes=%d result=%s\\n\", path, file.contentLen, file.contentLen > 0 ? \"DATA\" : \"EMPTY_OR_MISSING\");\n"
+                  "    }\n",
+                  "log language JSON file reads"
+              )
+
+              patch_once(
+                  json_c,
+                  '            fprintf(stderr, "JsonReader: trailing content after JSON value at position %zu\\n", parser.position);',
+                  '            size_t remaining = parser.length - parser.position;\n'
+                  '            fprintf(stderr, "[JSON_DIAG] trailing pos=%lu len=%lu remaining=%lu hex=", (unsigned long)parser.position, (unsigned long)parser.length, (unsigned long)remaining);\n'
+                  '            for (size_t j = 0; j < remaining && j < 24; ++j) fprintf(stderr, "%02X", (unsigned char)parser.input[parser.position + j]);\n'
+                  '            fprintf(stderr, "\\n");\n'
+                  '            fprintf(stderr, "JsonReader: trailing content after JSON value at position %lu\\n", (unsigned long)parser.position);',
+                  "log exact trailing JSON bytes and avoid unsupported %zu formatting"
+              )
+
+              patch_once(
+                  vm_c,
+                  '    JsonValue* json = JsonReader_parse(content);\n',
+                  '    JsonValue* json = JsonReader_parse(content);\n'
+                  '    if (json == nullptr) {\n'
+                  '        size_t jsonLen = strlen(content);\n'
+                  '        fprintf(stderr, "[JSON_DIAG] json_decode failed len=%lu head_hex=", (unsigned long)jsonLen);\n'
+                  '        for (size_t j = 0; j < jsonLen && j < 64; ++j) fprintf(stderr, "%02X", (unsigned char)content[j]);\n'
+                  '        fprintf(stderr, " head_text=%.64s\\n", content);\n'
+                  '    }\n',
+                  "identify json_decode input when parsing fails"
+              )
+
+          '''
+          patch = textwrap.indent(textwrap.dedent(patch), '    ')
+          upgraded = script.replace(anchor, patch + anchor, 1)
+          env = os.environ.copy()
+          result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', upgraded], env=env)
+          raise SystemExit(result.returncode)
+          PY
+          python3 /tmp/upgrade_v25.py
+
+      - name: Upload v25 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v25-json-diagnostics
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
