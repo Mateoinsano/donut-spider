@@ -1,0 +1,69 @@
+name: Build PS3 PKG v26 (language JSON compatibility + v24 controls)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v26
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install workflow helper tools
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml curl
+
+      - name: Preserve v24 controls and repair language JSON parsing
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          curl -fL https://raw.githubusercontent.com/Mateoinsano/donut-spider/main/.github/workflows/ps3-pkg-v25-json-diagnostics.yml -o /tmp/v25.yml
+          cat > /tmp/upgrade_v26.py <<'PY'
+          import subprocess
+          import yaml
+          from pathlib import Path
+
+          doc = yaml.safe_load(Path('/tmp/v25.yml').read_text(encoding='utf-8'))
+          steps = doc.get('jobs', {}).get('build-pkg', {}).get('steps', [])
+          target = next((s for s in steps if 'upgrade_v25.py' in s.get('run', '')), None)
+          if target is None:
+              raise SystemExit('Could not find the v25 build runner; refusing to build.')
+          script = target['run']
+
+          needle = "'"*3 + "\npatch = textwrap.indent(textwrap.dedent(patch), '    ')\n"
+          if script.count(needle) != 1:
+              raise SystemExit('Could not locate the v25 patch insertion point exactly once.')
+
+          extra = r'''
+              # Accept a trailing comma before the closing brace in language JSON.
+              patch_once(
+                  json_c,
+                  '        if (peek(parser) == \',\') {\n            advance(parser);\n        } else if (peek(parser) == \'}\') {',
+                  '        if (peek(parser) == \',\') {\n            advance(parser);\n            skipWhitespace(parser);\n            if (peek(parser) == \'}\') {\n                advance(parser);\n                return value;\n            }\n        } else if (peek(parser) == \'}\') {',
+                  "accept trailing comma in JSON objects"
+              )
+
+              # Keep a successfully parsed language object if only a tiny tail remains.
+              patch_once(
+                  json_c,
+                  '            fprintf(stderr, "JsonReader: trailing content after JSON value at position %lu\\n", (unsigned long)parser.position);\n            JsonReader_free(result);\n            return nullptr;',
+                  '            fprintf(stderr, "JsonReader: trailing content after JSON value at position %lu\\n", (unsigned long)parser.position);\n            if (result->type == JSON_OBJECT && remaining <= 64) {\n                fprintf(stderr, "[JSON_DIAG] keeping parsed object entries=%d; ignoring short trailing tail\\n", result->object.count);\n                return result;\n            }\n            JsonReader_free(result);\n            return nullptr;',
+                  "retain parsed object when only a short trailing tail remains"
+              )
+          '''
+          script = script.replace(needle, extra + needle, 1)
+          result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script])
+          raise SystemExit(result.returncode)
+          PY
+          python3 /tmp/upgrade_v26.py
+
+      - name: Upload v26 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v26-language-json-fix
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
