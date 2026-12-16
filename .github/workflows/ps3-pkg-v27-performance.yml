@@ -1,0 +1,96 @@
+name: Build PS3 PKG v27 (conservative performance optimization + v26 fixes)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v27
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install workflow helper tools
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml curl
+
+      - name: Preserve v26 and apply conservative audio scheduling optimization
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          curl -fL https://raw.githubusercontent.com/Mateoinsano/donut-spider/main/.github/workflows/ps3-pkg-v26-language-json-fix.yml -o /tmp/v26.yml
+          cat > /tmp/upgrade_v27.py <<'PY'
+          import subprocess
+          import yaml
+          from pathlib import Path
+
+          doc = yaml.safe_load(Path('/tmp/v26.yml').read_text(encoding='utf-8'))
+          steps = doc.get('jobs', {}).get('build-pkg', {}).get('steps', [])
+          target = next((s for s in steps if 'upgrade_v26.py' in s.get('run', '')), None)
+          if target is None:
+              raise SystemExit('Could not find the known v26 build runner; refusing to build.')
+
+          script = target['run']
+          start_marker = "extra = r'''"
+          replace_marker = "script = script.replace(needle, extra + needle, 1)"
+          if script.count(start_marker) != 1 or script.count(replace_marker) != 1:
+              raise SystemExit('Could not locate the v26 patch block exactly once; refusing to build.')
+
+          start = script.index(start_marker) + len(start_marker)
+          end = script.index(replace_marker)
+          close = script.rfind("'''", start, end)
+          if close < 0:
+              raise SystemExit('Could not locate the end of the v26 patch block; refusing to build.')
+
+          performance_patch = r'''
+              # Conservative PS3 audio scheduling: avoid the audio worker preempting
+              # gameplay at high priority, and bound stream catch-up to one buffer
+              # per service pass. No audio samples, effects, music, or volumes change.
+              audio_c = root / "src/audio/openal/al_audio_system.c"
+
+              patch_once(
+                  audio_c,
+                  "if (SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH) != 0)",
+                  "if (SDL_SetThreadPriority(SDL_THREAD_PRIORITY_NORMAL) != 0)",
+                  "run audio service worker at normal SDL priority"
+              )
+
+              patch_once(
+                  audio_c,
+                  '750, 256 * 1024, THREAD_JOINABLE, "sp-audio");',
+                  '1500, 256 * 1024, THREAD_JOINABLE, "sp-audio");',
+                  "run native PS3 audio worker at normal priority"
+              )
+
+              patch_once(
+                  audio_c,
+                  "while (processed > 0) {",
+                  "if (processed > 0) {",
+                  "limit stream refill catch-up to one buffer per service pass"
+              )
+          '''
+          script = script[:close] + performance_patch + script[close:]
+
+          # Verify the inserted patch is present before executing the inherited v26 build.
+          for expected in (
+              "run audio service worker at normal SDL priority",
+              "run native PS3 audio worker at normal priority",
+              "limit stream refill catch-up to one buffer per service pass",
+          ):
+              if expected not in script:
+                  raise SystemExit(f'Missing expected v27 patch: {expected}')
+
+          result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script])
+          raise SystemExit(result.returncode)
+          PY
+          python3 /tmp/upgrade_v27.py
+
+      - name: Upload v27 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v27-performance
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
