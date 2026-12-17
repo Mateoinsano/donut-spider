@@ -1,0 +1,74 @@
+name: Build PS3 PKG v27 (Chapter 4 prophecy surface color fix + v26)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v27 prophecy fix
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install workflow helper tools
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml curl
+
+      - name: Preserve v26 and apply the Chapter 4 prophecy fix
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          curl -fL https://raw.githubusercontent.com/Mateoinsano/donut-spider/main/.github/workflows/ps3-pkg-v26-language-json-fix.yml -o /tmp/v26.yml
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import yaml
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          doc = yaml.safe_load(Path("/tmp/v26.yml").read_text(encoding="utf-8"))
+          steps = doc.get("jobs", {}).get("build-pkg", {}).get("steps", [])
+          target = next((s for s in steps if "upgrade_v26.py" in s.get("run", "")), None)
+          if target is None:
+              raise SystemExit("Could not find the exact v26 build step; refusing to build.")
+          script = target["run"]
+          anchor = "python3 /tmp/upgrade_v26.py"
+          if script.count(anchor) != 1:
+              raise SystemExit("Could not locate the v26 build invocation exactly once.")
+
+          patch = (
+              "python3 - <<'PYPROPHECY'\n"
+              "from pathlib import Path\n"
+              "p = Path('src/vm_builtins.c')\n"
+              "s = p.read_text(encoding='utf-8')\n"
+              "changes = [\n"
+              "    ('runner->renderer->vtable->drawSurface(runner->renderer, surfaceId, 0, 0, -1, -1, x, y, 1.0, 1.0, 0.0, 0xFFFFFFFF, runner->renderer->drawAlpha);',\n"
+              "     'runner->renderer->vtable->drawSurface(runner->renderer, surfaceId, 0, 0, -1, -1, x, y, 1.0, 1.0, 0.0, runner->renderer->drawColor, runner->renderer->drawAlpha);'),\n"
+              "    ('runner->renderer->vtable->drawSurface(runner->renderer, surfaceId, (int32_t) left, (int32_t) top, (int32_t) w, (int32_t) h, x, y, 1.0, 1.0, 0.0, 0xFFFFFFFF, runner->renderer->drawAlpha);',\n"
+              "     'runner->renderer->vtable->drawSurface(runner->renderer, surfaceId, (int32_t) left, (int32_t) top, (int32_t) w, (int32_t) h, x, y, 1.0, 1.0, 0.0, runner->renderer->drawColor, runner->renderer->drawAlpha);'),\n"
+              "]\n"
+              "for old, new in changes:\n"
+              "    count = s.count(old)\n"
+              "    if count != 1:\n"
+              "        raise SystemExit(f'Prophecy patch anchor expected once, found {count}; refusing to build.')\n"
+              "    s = s.replace(old, new, 1)\n"
+              "p.write_text(s, encoding='utf-8', newline='\\n')\n"
+              "print('PATCH OK: draw_surface and draw_surface_part now respect drawColor + drawAlpha.')\n"
+              "PYPROPHECY\n"
+          )
+          script = script.replace(anchor, patch + anchor, 1)
+          env = os.environ.copy()
+          env["GITHUB_WORKSPACE"] = str(root)
+          result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env)
+          raise SystemExit(result.returncode)
+          PY
+
+      - name: Upload v27 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v27-chapter4-prophecy-fix
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
