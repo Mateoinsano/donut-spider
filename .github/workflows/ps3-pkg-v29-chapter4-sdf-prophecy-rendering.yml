@@ -1,0 +1,199 @@
+name: Build PS3 PKG v29 (Chapter 4 SDF prophecy text rendering)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v29
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install workflow helper tools
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml curl
+
+      - name: Apply shared SDF font rendering fix and preserve v26 baseline
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          curl -fL https://raw.githubusercontent.com/Mateoinsano/donut-spider/main/.github/workflows/ps3-pkg-v26-language-json-fix.yml -o /tmp/v26.yml
+          cat > /tmp/upgrade_v29.py <<'PY'
+          import os
+          import subprocess
+          import yaml
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          doc = yaml.safe_load(Path("/tmp/v26.yml").read_text(encoding="utf-8"))
+          steps = doc.get("jobs", {}).get("build-pkg", {}).get("steps", [])
+          target = next((s for s in steps if "upgrade_v26.py" in s.get("run", "")), None)
+          if target is None:
+              raise SystemExit("Could not find the exact v26 build runner; refusing to build.")
+          script = target["run"]
+          anchor = "python3 /tmp/upgrade_v26.py"
+          if script.count(anchor) != 1:
+              raise SystemExit("Could not locate the v26 build invocation exactly once.")
+
+          patch = r'''python3 - <<'PYV29'
+          from pathlib import Path
+
+          def patch_once(path, old, new, label):
+              text = path.read_text(encoding="utf-8")
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f"{label}: expected exactly one anchor, found {count}; refusing to build.")
+              path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+              print("PATCH OK:", label, flush=True)
+
+          # SDF texels encode signed distance, not palette indices.
+          patch_once(
+              Path("src/ps3/paletted.fcg"),
+              "    uniform float uPaletteV,\n",
+              "    uniform float uPaletteV,\n    uniform float uSdfSpread,\n",
+              "add SDF spread shader uniform"
+          )
+          patch_once(
+              Path("src/ps3/paletted.fcg"),
+              "    oColor = tex2D(uPalette, float2(u, uPaletteV)) * vColor;\n",
+              "    if (uSdfSpread > 0.0) {\n"
+              "        float smoothing = 0.25 / uSdfSpread;\n"
+              "        float coverage = smoothstep(0.5 - smoothing, 0.5 + smoothing, idx);\n"
+              "        oColor = float4(vColor.rgb, vColor.a * coverage);\n"
+              "    } else {\n"
+              "        oColor = tex2D(uPalette, float2(u, uPaletteV)) * vColor;\n"
+              "    }\n",
+              "render SDF glyphs from distance values instead of CLUT colors"
+          )
+
+          p = Path("src/gl_legacy/gl_legacy_renderer.c")
+          patch_once(p, "extern GLint gPalettedFogLoc;\n",
+              "extern GLint gPalettedFogLoc;\nextern GLint gPalettedUSdfSpreadLoc;\n",
+              "declare SDF shader uniform location")
+          patch_once(
+              p,
+              "static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex);\n"
+              "static void glLegacyShaderEnd(void);\n"
+              "#define PS3_PALETTED_BEGIN(tpagIndex) glLegacyShaderBegin(gl,tpagIndex)\n",
+              "static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex,float sdfSpread);\n"
+              "static void glLegacyShaderEnd(void);\n"
+              "#define PS3_PALETTED_BEGIN(tpagIndex) glLegacyShaderBegin(gl,tpagIndex,0.0f)\n"
+              "#define PS3_PALETTED_BEGIN_SDF(tpagIndex,spread) glLegacyShaderBegin(gl,tpagIndex,spread)\n",
+              "pass SDF spread through shared text renderer"
+          )
+          old_call = "PS3_PALETTED_BEGIN(glyphTpagIdx);"
+          if p.read_text(encoding="utf-8").count(old_call) != 2:
+              raise SystemExit("Expected exactly two shared text glyph shader calls.")
+          text = p.read_text(encoding="utf-8").replace(
+              old_call,
+              "PS3_PALETTED_BEGIN_SDF(glyphTpagIdx, (font->hasSDFSpread && font->sdfSpread > 0) ? (float)font->sdfSpread : 0.0f);"
+          )
+
+          # Enable bilinear distance sampling only while SDF text is drawn.
+          resolve = "    if (!glResolveFontState(gl, dw, font, &fontState)) return;\n"
+          if text.count(resolve) != 2:
+              raise SystemExit("Expected both text paths to resolve font state exactly once.")
+          filter_on = (
+              "    bool sdfFont = !font->isSpriteFont && font->hasSDFSpread && font->sdfSpread > 0;\n"
+              "    if (sdfFont) {\n"
+              "        glBindTexture(GL_TEXTURE_2D, fontState.texId);\n"
+              "        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);\n"
+              "        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);\n"
+              "    }\n"
+          )
+          text = text.replace(resolve, resolve + filter_on, 1)
+          color_block = resolve + "    int32_t textLen = (int32_t) strlen(text);\n    if(textLen == 0) return;\n"
+          if text.count(color_block) != 1:
+              raise SystemExit("Could not find the gradient text setup exactly once.")
+          text = text.replace(color_block, color_block + filter_on, 1)
+          restore = (
+              "    }\n"
+              "    if (sdfFont) {\n"
+              "        glBindTexture(GL_TEXTURE_2D, fontState.texId);\n"
+              "        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);\n"
+              "        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);\n"
+              "    }\n"
+              "}\n\n"
+          )
+          end1 = "    }\n}\n\nstatic void glDrawTextColor("
+          end2 = "    }\n}\n\n// ===[ Dynamic Sprite Creation/Deletion ]==="
+          if text.count(end1) != 1 or text.count(end2) != 1:
+              raise SystemExit("Could not locate both shared text function endings exactly.")
+          text = text.replace(end1, restore + "static void glDrawTextColor(", 1)
+          text = text.replace(end2, restore + "// ===[ Dynamic Sprite Creation/Deletion ]===", 1)
+          p.write_text(text, encoding="utf-8", newline="\n")
+          print("PATCH OK: SDF filtering and both shared text paths", flush=True)
+
+          p = Path("src/gl_legacy/legacy_shaders.inc")
+          patch_once(
+              p,
+              "static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex) {",
+              "static void glLegacyShaderBegin(GLLegacyRenderer* gl,int32_t tpagIndex,float sdfSpread) {\n#ifndef PLATFORM_PS3\n    (void)sdfSpread;\n#endif",
+              "accept per-font SDF spread in shader setup"
+          )
+          patch_once(
+              p,
+              "    legacySetPaletteUniforms(&gl->paletteUniforms[program==gPalettedProgram?0:1], program,\n",
+              "    if (program == gPalettedProgram && gPalettedUSdfSpreadLoc >= 0) glUniform1f(gPalettedUSdfSpreadLoc, sdfSpread);\n"
+              "    legacySetPaletteUniforms(&gl->paletteUniforms[program==gPalettedProgram?0:1], program,\n",
+              "set SDF spread uniform"
+          )
+
+          p = Path("src/ps3/main.c")
+          patch_once(p, "GLint gPalettedFogLoc = -1;\n",
+              "GLint gPalettedFogLoc = -1;\nGLint gPalettedUSdfSpreadLoc = -1;\n",
+              "declare SDF uniform location")
+          patch_once(
+              p,
+              '        gPalettedFogLoc = glGetUniformLocation(gPalettedProgram, "uFogColor");\n',
+              '        gPalettedFogLoc = glGetUniformLocation(gPalettedProgram, "uFogColor");\n'
+              '        gPalettedUSdfSpreadLoc = glGetUniformLocation(gPalettedProgram, "uSdfSpread");\n',
+              "locate SDF shader uniform"
+          )
+
+          # Rebuild the embedded fragment program after Cg is installed by v18.
+          p = Path("tools/build-ps3-paletted-shader.py")
+          patch_once(
+              p,
+              'assert blob[:2] == b"FP" and b"uFogColor\0" in blob and b"uPaletteV\0" in blob',
+              'assert blob[:2] == b"FP" and b"uFogColor\0" in blob and b"uPaletteV\0" in blob and b"uSdfSpread\0" in blob',
+              "verify embedded SDF shader uniform"
+          )
+          p = Path(".github/workflows/ps3-pkg-v18.yml")
+          text = p.read_text(encoding="utf-8")
+          anchor = "      - name: Apply v17 performance patch"
+          if text.count(anchor) != 1:
+              raise SystemExit("Could not find v18 workflow insertion point for required shader compilation.")
+          step = (
+              "      - name: Compile SDF-aware paletted shader (required)\n"
+              "        env:\n"
+              "          PS3DEV: /usr/local/ps3dev\n"
+              "          PSL1GHT: /usr/local/ps3dev\n"
+              "        run: |\n"
+              "          export PATH=\"$PS3DEV/bin:$PATH\"\n"
+              "          export LD_LIBRARY_PATH=/usr/lib64:/usr/lib:$LD_LIBRARY_PATH\n"
+              "          python3 tools/build-ps3-paletted-shader.py\n\n"
+          )
+          p.write_text(text.replace(anchor, step + anchor, 1), encoding="utf-8", newline="\n")
+          print("PATCH OK: required SDF shader compilation", flush=True)
+          PYV29
+          '''
+          script = script.replace(anchor, patch + "\n          " + anchor, 1)
+          env = os.environ.copy()
+          env["GITHUB_WORKSPACE"] = str(root)
+          result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env)
+          raise SystemExit(result.returncode)
+          PY
+
+          python3 /tmp/upgrade_v29.py
+
+      - name: Upload v29 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v29-chapter4-sdf-prophecy-rendering
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
