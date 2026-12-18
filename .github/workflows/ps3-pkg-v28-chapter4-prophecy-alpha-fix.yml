@@ -1,0 +1,94 @@
+name: Build PS3 PKG v28 (Chapter 4 prophecy alpha compositing + v26)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build Donut Spider PS3 PKG v28 prophecy alpha fix
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install workflow helper tools
+        run: |
+          apt-get update
+          apt-get install -y python3-yaml curl
+
+      - name: Preserve v26 and fix alpha compositing for captured prophecy surfaces
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          curl -fL https://raw.githubusercontent.com/Mateoinsano/donut-spider/main/.github/workflows/ps3-pkg-v26-language-json-fix.yml -o /tmp/v26.yml
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import yaml
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          doc = yaml.safe_load(Path("/tmp/v26.yml").read_text(encoding="utf-8"))
+          steps = doc.get("jobs", {}).get("build-pkg", {}).get("steps", [])
+          target = next((s for s in steps if "upgrade_v26.py" in s.get("run", "")), None)
+          if target is None:
+              raise SystemExit("Could not find the exact v26 build step; refusing to build.")
+          script = target["run"]
+          anchor = "python3 /tmp/upgrade_v26.py"
+          if script.count(anchor) != 1:
+              raise SystemExit("Could not locate the v26 build invocation exactly once.")
+
+          patch = r'''python3 - <<'PYALPHA'
+          from pathlib import Path
+
+          p = Path("src/gl_legacy/gl_legacy_renderer.c")
+          s = p.read_text(encoding="utf-8")
+
+          def replace_once(old, new, label):
+              global s
+              count = s.count(old)
+              if count != 1:
+                  raise SystemExit(f"{label}: expected exactly one anchor, found {count}; refusing to build.")
+              s = s.replace(old, new, 1)
+
+          # The default framebuffer blend setup must accumulate destination alpha
+          # with source-over semantics, not multiply source alpha by itself.
+          replace_once(
+              "    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);",
+              "    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);",
+              "initial source-over blend setup"
+          )
+
+          # Keep the renderer's cached factors consistent with the actual GL state.
+          replace_once(
+              "    gl->currentSFactor = gl->currentSFactorAlpha = bm_src_alpha;\n    gl->currentDFactor = gl->currentDFactorAlpha = bm_inv_src_alpha;",
+              "    gl->currentSFactor = bm_src_alpha;\n    gl->currentDFactor = bm_inv_src_alpha;\n    gl->currentSFactorAlpha = bm_one;\n    gl->currentDFactorAlpha = bm_inv_src_alpha;",
+              "initial cached source-over factors"
+          )
+
+          # For the normal blend mode, use ONE / ONE_MINUS_SRC_ALPHA for the
+          # alpha channel while retaining the original RGB blend factors.
+          replace_once(
+              "    gl->currentSFactorAlpha = gl->currentSFactor;\n    gl->currentDFactorAlpha = gl->currentDFactor;\n    glBlendEquation(GLCommon_blendModeToEquation(mode));\n    glBlendFunc(GLCommon_blendFactorToGL(gl->currentSFactor), GLCommon_blendFactorToGL(gl->currentDFactor));",
+              "    gl->currentSFactorAlpha = (mode == bm_normal) ? bm_one : gl->currentSFactor;\n    gl->currentDFactorAlpha = gl->currentDFactor;\n    glBlendEquation(GLCommon_blendModeToEquation(mode));\n    glBlendFuncSeparate(\n        GLCommon_blendFactorToGL(gl->currentSFactor),\n        GLCommon_blendFactorToGL(gl->currentDFactor),\n        GLCommon_blendFactorToGL(gl->currentSFactorAlpha),\n        GLCommon_blendFactorToGL(gl->currentDFactorAlpha)\n    );",
+              "normal-mode alpha accumulation"
+          )
+
+          p.write_text(s, encoding="utf-8", newline="\n")
+          print("PATCH OK: normal source-over blending now accumulates framebuffer alpha correctly; RGB factors and extended blend modes are preserved.")
+          PYALPHA
+          '''
+          script = script.replace(anchor, patch + "\n          " + anchor, 1)
+          env = os.environ.copy()
+          env["GITHUB_WORKSPACE"] = str(root)
+          result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env)
+          raise SystemExit(result.returncode)
+          PY
+
+      - name: Upload v28 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg-v28-chapter4-prophecy-alpha-fix
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
