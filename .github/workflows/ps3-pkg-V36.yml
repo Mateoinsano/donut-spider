@@ -994,18 +994,14 @@ jobs:
                 '    PS3SessionLog_event("Options2: dump_surfaces=%d flip_tiled_in_surface=%d", gDonutDumpSurfaces, gDonutFlipTiledInSurface);\n'
                 '    PS3SessionLog_event("Options: flip_surfaces_host=', "main: log keys")
 
-          # ---- globals ----------------------------------------------------------------
-          patch(R, "int gDonutFlipIntoSurface = 0;  // surface drawn onto another user surface: mirror V\n",
-                "int gDonutFlipIntoSurface = 0;  // surface drawn onto another user surface: mirror V\n"
-                "int gDonutDumpSurfaces = 0;       // dump_surfaces=1: write TGA dumps of the prophecy surfaces to /dev_hdd0/DELTARUNE/dumps\n"
-                "int gDonutFlipTiledInSurface = 0; // flip_tiled_in_surface=1: mirror V for tiled sprites drawn into a user surface\n"
-                "static int gDonutDumpArmed = 0;   // surface leaves still to dump (armed by the first sprite capture)\n"
-                "static int gDonutDumpCount = 0;\n"
-                "static int gDonutArmedLog = 0;    // extra draw logging after the first sprite capture\n", "globals")
-
           # ---- helpers ----------------------------------------------------------------
           HELP = r'''#define PS3_PALETTED_END() glLegacyShaderEnd()
           #include <sys/stat.h>
+          int gDonutDumpSurfaces = 0;       // dump_surfaces=1: write TGA dumps of the prophecy surfaces to /dev_hdd0/DELTARUNE/dumps
+          int gDonutFlipTiledInSurface = 0; // flip_tiled_in_surface=1: mirror V for tiled sprites drawn into a user surface
+          static int gDonutDumpArmed = 0;   // surface leaves still to dump (armed by the first sprite capture)
+          static int gDonutDumpCount = 0;
+          static int gDonutArmedLog = 0;    // extra draw logging after the first sprite capture
           static void donutWriteTga(const char* path, const uint8_t* rgba, int w, int h) {
               FILE* f = fopen(path, "wb");
               if (f == NULL) return;
